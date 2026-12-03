@@ -13,7 +13,8 @@ from ticket_backend.api import create_app
 from ticket_backend.database import connect
 from ticket_backend.submissions import prune_submission_keys
 from ticket_backend.tickets import (
-    IdempotencyConflictError, add_comment, create_ticket, get_ticket, list_comments, list_tickets,
+    IdempotencyConflictError, add_comment, create_ticket, get_ticket, list_comments, list_tickets, set_status,
+    ticket_history,
 )
 from ticket_backend.tokens import create_token
 
@@ -207,6 +208,57 @@ class KeyRetentionTests(unittest.TestCase):
         self.assertEqual(retry.status_code, 201)
         self.assertNotEqual(retry.json()["id"], first.json()["id"])
         self.assertEqual(list_comments(ticket["id"], self.database), [first.json(), retry.json()])
+
+    def age_status_key(self, key, days, author=None, ticket_id=None):
+        with closing(connect(self.database)) as connection, connection:
+            connection.execute(
+                """UPDATE ticket_status_keys SET created_at = datetime('now', ?)
+                   WHERE owner = ? AND idempotency_key = ? AND (? IS NULL OR ticket_id = ?)""",
+                (f"-{days} days", author or "", key, ticket_id, ticket_id),
+            )
+
+    def test_pruning_deletes_old_status_keys_and_keeps_the_history(self):
+        ticket = self.create(None)
+        set_status(ticket["id"], "in_progress", self.database, note="Old", idempotency_key="old")
+        set_status(ticket["id"], "closed", self.database, note="Fresh", idempotency_key="recent")
+        self.age_status_key("old", 40, ticket_id=ticket["id"])
+        self.age_status_key("recent", 10, ticket_id=ticket["id"])
+        self.assertEqual(prune_submission_keys(30, self.database), {"deleted": 1})
+        with closing(connect(self.database)) as connection:
+            kept = [row[0] for row in connection.execute(
+                "SELECT idempotency_key FROM ticket_status_keys ORDER BY idempotency_key")]
+        self.assertEqual(kept, ["recent"])
+        self.assertEqual([event["note"] for event in ticket_history(ticket["id"], self.database)],
+                         ["", "Old", "Fresh"])
+        self.assertEqual(set_status(ticket["id"], "closed", self.database, note="Fresh",
+                                    idempotency_key="recent")["status"], "closed")
+
+    def test_a_pruned_status_key_applies_the_change_again(self):
+        ticket = self.create(None)
+        set_status(ticket["id"], "closed", self.database, note="Fixed", idempotency_key="k1")
+        self.age_status_key("k1", 40, ticket_id=ticket["id"])
+        prune_submission_keys(30, self.database)
+        set_status(ticket["id"], "open", self.database, note="Reopened")
+        second = set_status(ticket["id"], "closed", self.database, note="Different", idempotency_key="k1")
+        self.assertEqual(second["status"], "closed")
+        self.assertEqual([event["note"] for event in ticket_history(ticket["id"], self.database)],
+                         ["", "Fixed", "Reopened", "Different"])
+        self.assertEqual(set_status(ticket["id"], "closed", self.database, note="Different",
+                                    idempotency_key="k1"), second)
+        with self.assertRaises(IdempotencyConflictError):
+            set_status(ticket["id"], "open", self.database, note="Other", idempotency_key="k1")
+        self.assertEqual(get_ticket(ticket["id"], self.database)["status"], "closed")
+
+    def test_existing_databases_gain_the_status_key_index(self):
+        ticket = self.create(None)
+        first = set_status(ticket["id"], "closed", self.database, idempotency_key="k1")
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            connection.execute("DROP INDEX ticket_status_keys_created_at")
+        self.assertEqual(set_status(ticket["id"], "closed", self.database, idempotency_key="k1"), first)
+        with closing(sqlite3.connect(self.database)) as connection:
+            names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        self.assertIn("ticket_status_keys_created_at", names)
+        self.assertEqual(prune_submission_keys(1, self.database), {"deleted": 0})
 
     def test_existing_databases_gain_the_comment_key_index(self):
         ticket = self.create(None)

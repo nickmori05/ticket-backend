@@ -13,7 +13,7 @@ from ticket_backend.notifications import (
     NOTIFICATION_STATUSES, NotificationNotFoundError, count_due_notifications, deliver_notifications,
     list_notifications, prune_notifications, retry_notifications,
 )
-from ticket_backend.submissions import prune_submission_keys
+from ticket_backend.submissions import prune_submission_keys, status_key_revision
 from ticket_backend.tickets import (
     STATUSES, IdempotencyConflictError, StaleTicketError, TicketNotFoundError, add_comment, create_ticket, get_ticket,
     list_comments, list_tickets, set_status, statistics, ticket_history, ticket_state,
@@ -47,6 +47,9 @@ def parser() -> argparse.ArgumentParser:
     status.add_argument("--note", default="", help="Reason for this change (up to 500 characters)")
     status.add_argument("--if-match", type=int, metavar="REVISION",
                         help="Change the status only if the latest history entry still has this id")
+    status.add_argument("--idempotency-key",
+                        help="Reuse this key when retrying the same status change on this ticket "
+                             "(separate from API tokens' keys)")
     history = commands.add_parser("history", help="Show a ticket's recorded changes")
     history.add_argument("id", type=int)
     comment = commands.add_parser("comment", help="Add a comment to a ticket")
@@ -209,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command and return its exit code.
 
     0 means success, 1 a missing ticket, token, or notification, 2 invalid input or a storage error, 3 a reused
-    submission key with different content, 4 an unavailable SMTP server, 5 a status change whose revision is no
+    idempotency key with different content, 4 an unavailable SMTP server, 5 a status change whose revision is no
     longer current, and 130 cancellation.
     """
     args = parser().parse_args(argv)
@@ -228,7 +231,8 @@ def main(argv: list[str] | None = None) -> int:
                                   status=args.status, search=args.search)
         elif args.command == "status":
             revisions = None if args.if_match is None else (args.if_match,)
-            result = set_status(args.id, args.status, args.database, note=args.note, revisions=revisions)
+            result = set_status(args.id, args.status, args.database, note=args.note, revisions=revisions,
+                                idempotency_key=args.idempotency_key)
         elif args.command == "history":
             result = ticket_history(args.id, args.database)
         elif args.command == "comment":
@@ -260,8 +264,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             result = revoke_token(args.name, args.database)
         # JSON stays the ticket itself, so scripts that compare it with the API do not see a new field.
+        # A keyed status change prints the revision it saved. The ticket's revision now may be a later change.
         if not args.json and args.command in ("create", "show", "status"):
-            _ticket, revision = ticket_state(result["id"], args.database)
+            if args.command == "status" and args.idempotency_key:
+                revision = status_key_revision(args.idempotency_key, None, result["id"], args.database)
+            else:
+                _ticket, revision = ticket_state(result["id"], args.database)
             result = {**result, "revision": revision}
     except (TicketNotFoundError, TokenNotFoundError, NotificationNotFoundError) as error:
         print(f"Error: {error}", file=sys.stderr)

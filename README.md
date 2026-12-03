@@ -13,8 +13,8 @@ filed them by email.
   limited to scopes and a number of requests per minute, optionally expiring, and
   managed from the terminal.
 - **Safe retries**: an optional idempotency key, private to the token that sent it,
-  makes a repeated ticket submission or comment return the original instead of creating
-  a duplicate, until old keys are pruned.
+  makes a repeated ticket submission, status change, or comment return the original
+  instead of creating a duplicate, until old keys are pruned.
 - **Audit log** of every request made with a token: which token, what route, which
   ticket, and the result, readable over HTTP by tokens with `audit:read`.
 - **Email notifications** through a transactional outbox, delivered over SMTP with
@@ -65,7 +65,7 @@ Run `python3 tickets.py COMMAND --help` for every option.
 | `create [--title T] [--message M] [--email E] [--idempotency-key K]` | Submit a ticket; prompts for a missing title or message |
 | `show ID` | Show one ticket |
 | `list [--status S] [--search TEXT] [--limit N] [--offset N]` | List tickets, newest first |
-| `status ID STATUS [--note TEXT]` | Change status to `open`, `in_progress`, or `closed` |
+| `status ID STATUS [--note TEXT] [--if-match REVISION] [--idempotency-key K]` | Change status to `open`, `in_progress`, or `closed` |
 | `history ID` | Show recorded status changes |
 | `comment ID BODY [--idempotency-key K]` / `comments ID` | Add a comment / list comments, oldest first |
 | `stats` | Count tickets by status |
@@ -104,7 +104,8 @@ then needs both `--title` and `--message`.
 `history` includes that id on each entry in JSON output. `status --if-match REVISION`
 applies only while that entry is still the latest. A stale revision exits with code 5
 and leaves the ticket unchanged. JSON output of `show` and `status` does not add a
-revision field.
+revision field. `status --idempotency-key` repeats one change; text output of that
+command prints the revision saved with the key, not a revision recorded later.
 
 Titles are up to 120 characters, messages up to 10,000, comments up to 5,000, and
 status notes up to 500; surrounding whitespace is trimmed. Lists take `--limit`
@@ -171,6 +172,30 @@ curl -D - -H "Authorization: Bearer $TICKETS_TOKEN" http://127.0.0.1:8000/ticket
 curl -X PATCH http://127.0.0.1:8000/tickets/1/status \
   -H "Authorization: Bearer $TICKETS_TOKEN" \
   -H 'Content-Type: application/json' \
+  -H 'If-Match: "1"' \
+  -d '{"status":"closed","note":"Fixed"}'
+```
+
+### Idempotent status changes
+
+`PATCH /tickets/{id}/status` takes the same `Idempotency-Key` header as `POST /tickets`.
+The key belongs to the token and to that ticket. Sending it again with the same status,
+note, and `If-Match` revisions returns the original ticket and the original `ETag`,
+still with 200, and does not record another history entry or queue another notification,
+even if the ticket has since changed. A different status, note, or set of revisions
+returns 409 and changes nothing, and the response does not include the original note.
+Omitting `If-Match` and sending `*` are the same request, because neither requires a
+revision. The same key on another ticket, or from another token, is a new change, and
+it is not a submission or comment key of the same name. Omitting the header applies the
+change on every call. A stale `If-Match`, a missing ticket, or any other invalid
+request does not reserve the key. From the terminal, `status --idempotency-key` follows
+the same rules and a conflict exits with code 3.
+
+```sh
+curl -X PATCH http://127.0.0.1:8000/tickets/1/status \
+  -H "Authorization: Bearer $TICKETS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: close-1' \
   -H 'If-Match: "1"' \
   -d '{"status":"closed","note":"Fixed"}'
 ```
@@ -435,21 +460,31 @@ returns that comment. A different body conflicts, and an invalid comment does no
 reserve its key. The key applies to one ticket, so the same key on another ticket is
 a new comment. A retry does not change the ticket's status, history, or revision.
 
-Keys are kept until `keys prune --older-than DAYS` deletes submission and comment keys
-saved more than the given number of days ago, from every caller, so run it on a
-schedule to keep those tables from growing with every keyed submission or comment:
+A status change uses the same kind of key. `status --idempotency-key` and the header on
+`PATCH /tickets/{id}/status` save it in `ticket_status_keys` with the caller, the ticket,
+the status, the note, and the revisions `If-Match` required, in the transaction that
+applies the change. Reusing it for that same request returns the ticket and revision
+from the change. A different request conflicts. The retry does not record history or
+queue a notification, and it does not depend on the revision still being current.
+`*` and an omitted `If-Match` both record that no revision was required.
+
+Keys are kept until `keys prune --older-than DAYS` deletes submission, comment, and
+status keys saved more than the given number of days ago, from every caller, so run it
+on a schedule to keep those tables from growing with every keyed submission, comment,
+or status change:
 
 ```text
 0 3 * * * cd /path/to/ticket-backend && python3 tickets.py keys prune --older-than 30
 ```
 
-Tickets and comments are never deleted, only the ability to replay them: a pruned
-submission key used again, with any content, creates a new ticket instead of returning
-the original or a 409, and a pruned comment key adds another comment. Choose an age
-well beyond how long any client keeps retrying one submission or comment.
+Tickets, comments, and history are never deleted, only the ability to replay them: a
+pruned submission key used again, with any content, creates a new ticket instead of
+returning the original or a 409, a pruned comment key adds another comment, and a
+pruned status key applies the change again. Choose an age well beyond how long any
+client keeps retrying one submission, comment, or status change.
 Keys saved by earlier versions have no saved time, so they are pruned by the age of
-their ticket, which was created in the same transaction. Comment keys always have a
-saved time.
+their ticket, which was created in the same transaction. Comment and status keys always
+have a saved time.
 
 **Authentication.** Tokens are 256-bit random values. Only their SHA-256 hashes are
 stored, so a lost token cannot be recovered, only revoked and replaced under a new
@@ -501,9 +536,9 @@ python scripts/smoke_docker.py   # needs Docker
 
 The unit tests use temporary databases and cover validation, persistence, schema
 upgrades from older databases, transaction rollback, concurrent writers, conditional
-status changes, idempotent retries of submissions and comments, their per-token keys,
-and pruning them, token authentication, scopes, expiry, and rate limits, the audit log,
-the CLI and HTTP interfaces, and notification delivery. SMTP tests talk to a small SMTP server
+status changes, idempotent retries of submissions, status changes, and comments, their
+per-token keys, and pruning them, token authentication, scopes, expiry, and rate limits,
+the audit log, the CLI and HTTP interfaces, and notification delivery. SMTP tests talk to a small SMTP server
 on 127.0.0.1 inside the test process (`tests/smtp_stub.py`) and never contact a real mail server. The Docker smoke test
 builds the image and checks that the API and CLI containers share data, that a
 read-only token cannot write, see emails, or read the outbox or audit log, that the
@@ -512,8 +547,10 @@ gets 429 and is not audited, that the API sees
 notifications the CLI sent, that tickets, tokens, and idempotency
 keys survive container recreation, that the CLI's keys are separate from the API
 token's, that a repeated comment key returns the original comment and a different body
-is refused, that the CLI prunes an old key so the API's next retry creates a new ticket
-or comment, that the image runs as a non-root user, and that `send-notifications`
+is refused, that a repeated status key returns the original ticket and `ETag` and a
+different note is refused, that the CLI prunes an old key so the API's next retry
+creates a new ticket or comment or applies the status change again, that the image runs
+as a non-root user, and that `send-notifications`
 delivers through the image. It uses a
 random loopback port and removes only its own Compose project and volume. GitHub
 Actions runs ruff, the unit tests on Python 3.10, 3.11, and 3.14, and the Docker smoke
@@ -535,10 +572,12 @@ test.
   `local`). Entries from before attribution existed have none either.
 - Idempotency keys are deleted only by `keys prune`, which needs an external
   scheduler, and a key pruned while a client is still retrying lets that retry create a
-  duplicate ticket or another comment. Keys belong to a token's name, so a replacement
-  token cannot replay keys sent by the one it replaces. Comment keys are also scoped to
-  one ticket. A comment sent without a key is stored again on every retry. Keys saved
-  by earlier versions for tickets with no recorded creator remain shared by every caller.
+  duplicate ticket, apply a status change again, or add another comment. Keys belong to
+  a token's name, so a replacement token cannot replay keys sent by the one it replaces.
+  Comment and status keys are also scoped to one ticket. A comment sent without a key is
+  stored again on every retry, and a status change sent without a key is applied again,
+  which can overwrite a newer change when `If-Match` is omitted. Keys saved by earlier
+  versions for tickets with no recorded creator remain shared by every caller.
 - The audit log is written after each request, not in the same transaction, so a
   crash or storage failure between the two leaves a completed request unrecorded.
   Requests without a valid token are not recorded, the client address is the proxy's
