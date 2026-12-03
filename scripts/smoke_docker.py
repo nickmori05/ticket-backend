@@ -28,6 +28,8 @@ with sqlite3.connect("/data/tickets.db") as connection:
                        "WHERE owner = 'smoke'")
     connection.execute("UPDATE ticket_comment_keys SET created_at = datetime('now', '-2 days') "
                        "WHERE owner = 'smoke'")
+    connection.execute("UPDATE ticket_status_keys SET created_at = datetime('now', '-2 days') "
+                       "WHERE owner = 'smoke'")
 """
 
 
@@ -212,14 +214,53 @@ def main() -> int:
         status, replayed_note = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
                                         comment_key)
         assert status == 201 and replayed_note == noted, "CLI comment key changed the token's replay"
+        status_key = "status-" + key
+        seen = {}
+        status, before_move = request(api_address(), f"/tickets/{http_id}", captured=seen)
+        assert status == 200 and before_move["status"] == "closed"
+        move = {"status": "in_progress", "note": "Working"}
+        moved_tag = {}
+        status, moved = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                if_match=seen["ETag"], captured=moved_tag)
+        assert status == 200 and moved["status"] == "in_progress" and moved_tag.get("ETag", "").startswith('"')
+        repeated_tag = {}
+        status, repeated_move = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                        if_match=seen["ETag"], captured=repeated_tag)
+        assert status == 200 and repeated_move == moved and repeated_tag["ETag"] == moved_tag["ETag"], \
+            "Status retry did not return the original response"
+        try:
+            request(api_address(), f"/tickets/{http_id}/status", "PATCH",
+                    {"status": "in_progress", "note": "Different"}, status_key, if_match=seen["ETag"])
+            raise AssertionError("API applied a status change when its idempotency key was reused")
+        except HTTPError as error:
+            assert error.code == 409, f"Expected 409 for a conflicting status key, got {error.code}"
+        assert len(command("history", http_id)) == 3, "Conflicting status key wrote history"
+        local_status = command("status", http_id, "closed", "--note", "From the CLI", "--idempotency-key", status_key)
+        assert local_status["status"] == "closed", "CLI did not apply its own status key"
+        replay_tag = {}
+        status, replayed_move = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                        if_match=seen["ETag"], captured=replay_tag)
+        assert status == 200 and replayed_move == moved and replay_tag["ETag"] == moved_tag["ETag"], \
+            "Status retry followed a later change"
+        assert command("show", http_id)["status"] == "closed", "Status retry changed the current ticket"
         assert command("keys", "prune", "--older-than", "1") == {"deleted": 0}, "Pruning deleted fresh keys"
         run("run", "--rm", "-T", "--entrypoint", "python", "tickets", "-c", AGE_TOKEN_KEYS)
-        assert command("keys", "prune", "--older-than", "1") == {"deleted": 2}, "CLI did not prune the old keys"
+        assert command("keys", "prune", "--older-than", "1") == {"deleted": 3}, "CLI did not prune the old keys"
         status, renewed = request(api_address(), "/tickets", "POST", payload, key)
         assert status == 201 and renewed["id"] != submitted["id"], "API replayed a pruned idempotency key"
         status, renewed_note = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
                                        comment_key)
         assert status == 201 and renewed_note["id"] != noted["id"], "API replayed a pruned comment key"
+        history_before = len(command("history", http_id))
+        current = {}
+        status, _closed = request(api_address(), f"/tickets/{http_id}", captured=current)
+        assert status == 200 and _closed["status"] == "closed"
+        # The saved key required the older ETag. Reusing the key with the current one applies only after pruning;
+        # otherwise it conflicts and leaves the ticket closed.
+        status, renewed_move = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                       if_match=current["ETag"])
+        assert status == 200 and renewed_move["status"] == "in_progress", "Pruned status key was not applied"
+        assert len(command("history", http_id)) == history_before + 1, "API replayed a pruned status key"
         command("token", "revoke", "smoke")
         try:
             request(api_address(), "/stats")
@@ -229,7 +270,7 @@ def main() -> int:
         print("Docker CLI/API sharing, API tokens with scopes, status attribution, conditional status updates, "
               "the audit log, rate limits, "
               "notification outbox, its API, and SMTP delivery, persistent per-token retries, comment retries, "
-              "and key pruning, container recreation, and non-root execution passed.")
+              "status retries, and key pruning, container recreation, and non-root execution passed.")
         return 0
     except subprocess.CalledProcessError as error:
         print(error.stderr, file=sys.stderr)

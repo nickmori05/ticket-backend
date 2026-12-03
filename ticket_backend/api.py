@@ -27,6 +27,7 @@ from ticket_backend.notifications import (
     NotificationNotFoundError, NotificationStateError, get_notification, list_notifications, retry_notifications,
 )
 from ticket_backend.ratelimit import RateLimiter, rate_limit_from_environment, require_rate_limit
+from ticket_backend.submissions import status_key_revision
 from ticket_backend.tickets import (
     IdempotencyConflictError, StaleTicketError, TicketNotFoundError, add_comment, create_ticket, list_comments,
     list_tickets, set_status, statistics, ticket_history, ticket_state,
@@ -291,18 +292,28 @@ def create_app(database: Path | None = None, *, rate_limit: int | None = None) -
         return shown(ticket, access)
 
     @protected.patch("/tickets/{ticket_id}/status", response_model=TicketOutput,
-                     responses={412: {"description": "If-Match does not name the ticket's current revision"}})
+                     responses={409: {"description": "This token already used the key for a different status change "
+                                                    "on this ticket"},
+                                412: {"description": "If-Match does not name the ticket's current revision"}})
     def change_status(
         ticket_id: TicketId, payload: StatusInput, response: Response, access: Annotated[dict, Depends(writer)],
         if_match: Annotated[str | None, Header(
             description='The ticket\'s current ETag, a comma-separated list of them, or *. '
                         'Omit to overwrite the status unconditionally. Example: "3".'
         )] = None,
+        idempotency_key: Annotated[str | None, Header(
+            description="Reuse for retries of one status change on this ticket; each token has its own keys. "
+                        "1-128 ASCII letters, digits, dots, underscores, or hyphens."
+        )] = None,
     ):
         revisions = None if if_match is None else revisions_from_if_match(if_match)
         ticket = set_status(ticket_id, payload.status, database, note=payload.note, author=access["name"],
-                            revisions=revisions)
-        _current, revision = ticket_state(ticket_id, database)
+                            revisions=revisions, idempotency_key=idempotency_key)
+        # A keyed retry repeats the revision from that change. Reading it again would name whatever is current.
+        if idempotency_key is None:
+            _current, revision = ticket_state(ticket_id, database)
+        else:
+            revision = status_key_revision(idempotency_key, access["name"], ticket_id, database)
         response.headers["ETag"] = entity_tag(revision)
         return shown(ticket, access)
 
