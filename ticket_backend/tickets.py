@@ -5,7 +5,9 @@ from pathlib import Path
 
 from ticket_backend.database import DEFAULT_DATABASE, connect
 from ticket_backend.notifications import queue_notification
-from ticket_backend.submissions import require_key, save_comment, save_submission, saved_comment, saved_submission
+from ticket_backend.submissions import (
+    require_key, save_comment, save_status, save_submission, saved_comment, saved_status, saved_submission,
+)
 from ticket_backend.validation import optional_author, optional_email, require_id, require_page, require_text
 
 
@@ -26,6 +28,19 @@ class StaleTicketError(Exception):
     def __init__(self, revision: int):
         self.revision = revision
         super().__init__(f"The ticket has changed since that revision; its current revision is {revision}.")
+
+
+def _canonical_revisions(revisions: tuple[int, ...] | None) -> tuple[int, ...] | None:
+    """Return revisions in a stable order, so an If-Match list matches however the client ordered it."""
+    if revisions is None:
+        return None
+    return tuple(sorted(set(revisions)))
+
+
+def _same_status_request(saved: dict, status: str, note: str, revisions: tuple[int, ...] | None) -> bool:
+    recorded = saved["revisions"]
+    recorded_revisions = None if recorded is None else tuple(recorded)
+    return saved["status"] == status and saved["note"] == note and recorded_revisions == _canonical_revisions(revisions)
 
 
 def _require_revisions(revisions: tuple[int, ...] | None) -> tuple[int, ...] | None:
@@ -159,20 +174,28 @@ def set_status(
     note: str = "",
     author: str | None = None,
     revisions: tuple[int, ...] | None = None,
+    idempotency_key: str | None = None,
 ) -> dict:
     """Change a ticket's status, recording a history entry and queuing a notification in one transaction.
 
     Setting the current status again returns the ticket unchanged and records nothing. When revisions is given,
     the change applies only if the ticket's latest history entry is one of them; otherwise StaleTicketError
     is raised and nothing is written. None keeps the previous behavior and overwrites unconditionally.
+
+    A key belongs to the author and to one ticket. Reusing it for the same status, note, and revisions returns
+    the ticket from that change and writes nothing else, even if the ticket has since moved on. Different
+    content raises IdempotencyConflictError. A missing ticket, a stale revision, or invalid input does not
+    reserve the key.
     """
     ticket_id = require_id(ticket_id)
     if status not in STATUSES:
         raise ValueError(f"Status must be one of: {', '.join(STATUSES)}.")
     if not isinstance(note, str) or len(note.strip()) > 500:
         raise ValueError("Note must be text of at most 500 characters.")
+    note = note.strip()
     author = optional_author(author)
     revisions = _require_revisions(revisions)
+    idempotency_key = require_key(idempotency_key)
     with closing(connect(database)) as connection:
         with connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -181,6 +204,15 @@ def set_status(
             ).fetchone()
             if row is None:
                 raise TicketNotFoundError(f"Ticket #{ticket_id} was not found.")
+            if idempotency_key is not None:
+                # A retry is answered before the revision check. The revision it named may no longer be current,
+                # and applying the change again would record a second history entry and queue another notification.
+                saved = saved_status(connection, idempotency_key, author, ticket_id)
+                if saved is not None:
+                    if not _same_status_request(saved, status, note, revisions):
+                        raise IdempotencyConflictError(
+                            "Idempotency key was already used for a different status change.")
+                    return saved["ticket"]
             current = connection.execute(
                 "SELECT MAX(id) AS revision FROM ticket_events WHERE ticket_id = ?", (ticket_id,)
             ).fetchone()["revision"]
@@ -189,19 +221,32 @@ def set_status(
             if revisions is not None and int(current or 0) not in revisions:
                 raise StaleTicketError(int(current or 0))
             if row["status"] == status:
-                return dict(row)
-            connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (status, ticket_id))
-            event = connection.execute(
-                """INSERT INTO ticket_events (ticket_id, from_status, to_status, note, author)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (ticket_id, row["status"], status, note.strip(), author),
-            )
-            body = f"Ticket #{ticket_id} changed from {row['status']} to {status}."
-            queue_notification(connection, row, event.lastrowid, f"is now {status}",
-                               body + (f"\n\n{note.strip()}" if note.strip() else ""))
-            return dict(connection.execute(
-                "SELECT * FROM tickets WHERE id = ?", (ticket_id,)
-            ).fetchone())
+                ticket = dict(row)
+                revision = int(current or 0)
+            else:
+                connection.execute("UPDATE tickets SET status = ? WHERE id = ?", (status, ticket_id))
+                event = connection.execute(
+                    """INSERT INTO ticket_events (ticket_id, from_status, to_status, note, author)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (ticket_id, row["status"], status, note, author),
+                )
+                body = f"Ticket #{ticket_id} changed from {row['status']} to {status}."
+                queue_notification(connection, row, event.lastrowid, f"is now {status}",
+                                   body + (f"\n\n{note}" if note else ""))
+                ticket = dict(connection.execute(
+                    "SELECT * FROM tickets WHERE id = ?", (ticket_id,)
+                ).fetchone())
+                revision = int(event.lastrowid)
+            if idempotency_key is not None:
+                recorded = _canonical_revisions(revisions)
+                save_status(connection, idempotency_key, author, ticket_id, {
+                    "status": status,
+                    "note": note,
+                    "revisions": None if recorded is None else list(recorded),
+                    "revision": revision,
+                    "ticket": ticket,
+                })
+            return ticket
 
 
 def ticket_history(ticket_id: int, database: Path = DEFAULT_DATABASE) -> list[dict]:

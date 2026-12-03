@@ -63,6 +63,19 @@ CREATE TABLE IF NOT EXISTS ticket_comment_keys (
 
 CREATE INDEX IF NOT EXISTS ticket_comment_keys_created_at ON ticket_comment_keys(created_at);
 
+-- One saved status response per caller, ticket, and key. A retry returns it instead of applying the change again.
+CREATE TABLE IF NOT EXISTS ticket_status_keys (
+    -- The token name, or '' for changes without an author, such as those from the terminal.
+    owner TEXT NOT NULL,
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+    idempotency_key TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (owner, ticket_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS ticket_status_keys_created_at ON ticket_status_keys(created_at);
+
 CREATE TABLE IF NOT EXISTS api_tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,

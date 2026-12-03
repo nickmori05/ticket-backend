@@ -1,10 +1,10 @@
-"""Idempotency keys for ticket submissions and comments. Each caller has its own keys, so one token cannot replay
-another's.
+"""Idempotency keys for ticket submissions, comments, and status changes. Each caller has its own keys, so one
+token cannot replay another's.
 
 A caller is identified by its author: the token name over HTTP, or no author from the terminal. Submission keys
-saved before keys were scoped are read from the older ticket_submissions table and never rewritten. Comment keys
-are also scoped to the ticket they were used on. Keys are kept until prune_submission_keys deletes them by age;
-after that, the same key creates a new ticket or comment.
+saved before keys were scoped are read from the older ticket_submissions table and never rewritten. Comment and
+status keys are also scoped to the ticket they were used on. Keys are kept until prune_submission_keys deletes
+them by age; after that, the same key creates a new ticket or comment, or applies the status change again.
 """
 
 from contextlib import closing
@@ -73,12 +73,44 @@ def save_comment(connection: sqlite3.Connection, key: str, author: str | None, c
     )
 
 
+def saved_status(connection: sqlite3.Connection, key: str, author: str | None, ticket_id: int) -> dict | None:
+    """Return the status change saved for this caller's key on this ticket, or None when it has not been used."""
+    row = connection.execute(
+        """SELECT response_json FROM ticket_status_keys
+           WHERE owner = ? AND ticket_id = ? AND idempotency_key = ?""",
+        (_owner(author), ticket_id, key),
+    ).fetchone()
+    return json.loads(row["response_json"]) if row is not None else None
+
+
+def save_status(connection: sqlite3.Connection, key: str, author: str | None, ticket_id: int, response: dict) -> None:
+    """Record the status response for this caller's key in the transaction that applied it."""
+    connection.execute(
+        """INSERT INTO ticket_status_keys (owner, ticket_id, idempotency_key, response_json)
+           VALUES (?, ?, ?, ?)""",
+        (_owner(author), ticket_id, key, json.dumps(response, ensure_ascii=False)),
+    )
+
+
+def status_key_revision(key: str, author: str | None, ticket_id: int, database: Path = DEFAULT_DATABASE) -> int:
+    """Return the ticket revision saved with this caller's status key.
+
+    That is the revision the original change left. A later change to the ticket does not replace it, so a retry
+    can repeat the original response instead of describing the ticket as it is now.
+    """
+    with closing(connect(database)) as connection:
+        saved = saved_status(connection, key, author, ticket_id)
+    if saved is None:
+        raise LookupError("No status change is saved for this idempotency key.")
+    return int(saved["revision"])
+
+
 def prune_submission_keys(older_than_days: int, database: Path = DEFAULT_DATABASE) -> dict:
     """Delete idempotency keys saved more than a number of days ago and return how many were deleted.
 
     Older submission keys have no saved time, so they are aged by their ticket, which was created in the same
-    transaction. Comment keys are aged by when they were saved. Tickets and comments are kept; only the ability
-    to replay them ends.
+    transaction. Comment and status keys are aged by when they were saved. Tickets, comments, and history are
+    kept; only the ability to replay them ends.
     """
     age = require_age_days(older_than_days)
     with closing(connect(database)) as connection, connection:
@@ -92,5 +124,8 @@ def prune_submission_keys(older_than_days: int, database: Path = DEFAULT_DATABAS
         ).rowcount
         deleted += connection.execute(
             "DELETE FROM ticket_comment_keys WHERE created_at < datetime('now', ?)", (age,)
+        ).rowcount
+        deleted += connection.execute(
+            "DELETE FROM ticket_status_keys WHERE created_at < datetime('now', ?)", (age,)
         ).rowcount
     return {"deleted": deleted}
