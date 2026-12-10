@@ -4,17 +4,17 @@
 
 A support-ticket tracker built on Python and SQLite, with a command line and an
 HTTP API that share one database. Tickets move between `open`, `in_progress`, and
-`closed` with a recorded history, collect comments, and can notify the person who
-filed them by email.
+`closed` with a recorded history, collect comments that can be edited or deleted, and
+can notify the person who filed them by email.
 
 - **CLI** using only the standard library: create, search, and update tickets, with
   text or JSON output and stable exit codes.
 - **HTTP API** built with FastAPI, protected by bearer tokens that are stored hashed,
   limited to scopes and a number of requests per minute, optionally expiring, and
-  managed from the terminal.
+  managed and rotated from the terminal.
 - **Safe retries**: an optional idempotency key, private to the token that sent it,
-  makes a repeated submission return the original ticket instead of creating a duplicate,
-  until old keys are pruned.
+  makes a repeated ticket submission, status change, or comment return the original
+  instead of creating a duplicate, until old keys are pruned.
 - **Audit log** of every request made with a token: which token, what route, which
   ticket, and the result, readable over HTTP by tokens with `audit:read`.
 - **Email notifications** through a transactional outbox, delivered over SMTP with
@@ -65,9 +65,11 @@ Run `python3 tickets.py COMMAND --help` for every option.
 | `create [--title T] [--message M] [--email E] [--idempotency-key K]` | Submit a ticket; prompts for a missing title or message |
 | `show ID` | Show one ticket |
 | `list [--status S] [--search TEXT] [--limit N] [--offset N]` | List tickets, newest first |
-| `status ID STATUS [--note TEXT]` | Change status to `open`, `in_progress`, or `closed` |
+| `status ID STATUS [--note TEXT] [--if-match REVISION] [--idempotency-key K]` | Change status to `open`, `in_progress`, or `closed` |
 | `history ID` | Show recorded status changes |
-| `comment ID BODY` / `comments ID` | Add a comment / list comments, oldest first |
+| `comment ID BODY [--idempotency-key K]` / `comments ID` | Add a comment / list comments, oldest first |
+| `edit-comment ID COMMENT_ID BODY` | Replace a comment's text |
+| `delete-comment ID COMMENT_ID` | Delete a comment's text and hide it from listings |
 | `stats` | Count tickets by status |
 | `outbox [--status S] [--ticket ID] [--limit N] [--offset N]` | List queued notifications, oldest first |
 | `send-notifications [--limit N] [--max-attempts N] [--retry-delay S]` | Send due notifications over SMTP |
@@ -77,6 +79,7 @@ Run `python3 tickets.py COMMAND --help` for every option.
 | `suppressions add ADDRESS` / `suppressions remove ADDRESS` | Stop / resume notifications to an address |
 | `token create NAME [--scope S ...] [--expires-in DAYS] [--rate-limit N]` | Create an API token, shown once |
 | `token list` / `token revoke NAME` | List tokens with their scopes and state / revoke one |
+| `token rotate NAME [--grace-period MINUTES] [--expires-in DAYS]` | Replace a token's secret, keeping its name, scopes, and history |
 | `audit list [--token NAME] [--ticket ID] [--limit N] [--offset N]` | List recorded API requests, newest first |
 | `audit prune --older-than DAYS` | Delete recorded API requests older than 1 to 3650 days |
 | `keys prune --older-than DAYS` | Delete idempotency keys saved more than 1 to 3650 days ago |
@@ -99,7 +102,15 @@ then needs both `--title` and `--message`.
 | `2` | Invalid input or configuration, or a storage error |
 | `3` | Idempotency key already used for different content |
 | `4` | SMTP server unreachable, or it rejected STARTTLS or the login |
+| `5` | Status change whose `--if-match` revision is no longer current |
 | `130` | Cancelled |
+
+`show` prints a ticket's revision in text output: the id of its latest history entry.
+`history` includes that id on each entry in JSON output. `status --if-match REVISION`
+applies only while that entry is still the latest. A stale revision exits with code 5
+and leaves the ticket unchanged. JSON output of `show` and `status` does not add a
+revision field. `status --idempotency-key` repeats one change; text output of that
+command prints the revision saved with the key, not a revision recorded later.
 
 Titles are up to 120 characters, messages up to 10,000, comments up to 5,000, and
 status notes up to 500; surrounding whitespace is trimmed. Lists take `--limit`
@@ -121,6 +132,8 @@ Every endpoint except `/health` and the docs requires `Authorization: Bearer TOK
 | `GET /tickets/{id}/history` | `tickets:read` | Recorded status changes, each with its `author` |
 | `POST /tickets/{id}/comments` | `tickets:write` | Add a comment from JSON `body`; returns 201 |
 | `GET /tickets/{id}/comments` | `tickets:read` | Comments, oldest first |
+| `PATCH /tickets/{id}/comments/{comment_id}` | `tickets:write` | Replace the text of the token's own comment from JSON `body` |
+| `DELETE /tickets/{id}/comments/{comment_id}` | `tickets:write` | Delete the token's own comment; returns 204 |
 | `GET /stats` | `tickets:read` | Ticket counts by status |
 | `GET /notifications` | `notifications:read` | Outbox, oldest first, with optional `status`, `ticket_id`, `limit`, and `offset` |
 | `GET /notifications/{id}` | `notifications:read` | One notification with its attempts and last error |
@@ -145,18 +158,83 @@ curl -X PATCH http://127.0.0.1:8000/tickets/1/status \
 A missing, unknown, revoked, or expired token returns 401 before any ticket is read,
 and a token without the route's scope returns 403 with
 `WWW-Authenticate: Bearer error="insufficient_scope", scope="..."`. A token over its
-[rate limit](#rate-limits) returns 429 with `Retry-After`. A missing ticket
-or notification returns 404, a reused idempotency key with different content or a
-retry of a notification that is not `failed` 409, invalid fields 422, and a storage
-failure 503 without exposing file paths. Unknown JSON fields are rejected. Ticket creation, status changes, and comments record the
-name of the token that made them.
+[rate limit](#rate-limits) returns 429 with `Retry-After`, and changing another
+author's [comment](#comments) 403. A missing ticket, comment, or notification
+returns 404, a reused idempotency key with different content or a
+retry of a notification that is not `failed` 409, a status change whose `If-Match` is not
+the ticket's current revision 412, invalid fields 422, and a storage
+failure 503 without exposing file paths. Unknown JSON fields are rejected. Ticket creation, status changes, and
+comments and their edits record the name of the token that made them.
+
+### Conditional status changes
+
+`GET /tickets/{id}` and a successful `PATCH /tickets/{id}/status` return an `ETag`: the
+ticket's revision in quotes, such as `"3"`. Send that value back as `If-Match` to apply
+the change only if that history entry is still the latest. A comma-separated list matches
+when one tag is current, `*` matches whatever the revision is now, and a weak tag such
+as `W/"3"` is compared the same way. Any other value returns 412 with the current `ETag`
+and writes nothing, including when the requested status is already set. Omitting
+`If-Match` overwrites the status as before. A malformed `If-Match` returns 422. Adding a
+comment does not change the revision. `POST /tickets` sends no `ETag`, because an
+idempotent replay returns the saved response rather than the ticket as it is now.
+
+```sh
+curl -D - -H "Authorization: Bearer $TICKETS_TOKEN" http://127.0.0.1:8000/tickets/1
+curl -X PATCH http://127.0.0.1:8000/tickets/1/status \
+  -H "Authorization: Bearer $TICKETS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'If-Match: "1"' \
+  -d '{"status":"closed","note":"Fixed"}'
+```
+
+### Idempotent status changes
+
+`PATCH /tickets/{id}/status` takes the same `Idempotency-Key` header as `POST /tickets`.
+The key belongs to the token and to that ticket. Sending it again with the same status,
+note, and `If-Match` revisions returns the original ticket and the original `ETag`,
+still with 200, and does not record another history entry or queue another notification,
+even if the ticket has since changed. A different status, note, or set of revisions
+returns 409 and changes nothing, and the response does not include the original note.
+Omitting `If-Match` and sending `*` are the same request, because neither requires a
+revision. The same key on another ticket, or from another token, is a new change, and
+it is not a submission or comment key of the same name. Omitting the header applies the
+change on every call. A stale `If-Match`, a missing ticket, or any other invalid
+request does not reserve the key. From the terminal, `status --idempotency-key` follows
+the same rules and a conflict exits with code 3.
+
+```sh
+curl -X PATCH http://127.0.0.1:8000/tickets/1/status \
+  -H "Authorization: Bearer $TICKETS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: close-1' \
+  -H 'If-Match: "1"' \
+  -d '{"status":"closed","note":"Fixed"}'
+```
+
+### Idempotent comments
+
+`POST /tickets/{id}/comments` takes the same `Idempotency-Key` header as `POST /tickets`.
+The key belongs to the token and to that ticket. Sending it again with the same body
+returns the original comment, still with 201. A different body returns 409 and adds
+nothing, and the response does not include the original text. The same key on another
+ticket, or from another token, is a new comment, and it is not the submission key of
+the same name. Omitting the header adds a comment on every call. From the terminal,
+`comment --idempotency-key` follows the same rules and a conflict exits with code 3.
+
+```sh
+curl -X POST http://127.0.0.1:8000/tickets/1/comments \
+  -H "Authorization: Bearer $TICKETS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: login-note-1' \
+  -d '{"body":"Asked for logs"}'
+```
 
 ### Token scopes and expiry
 
 | Scope | Grants |
 | --- | --- |
 | `tickets:read` | Reading tickets, history, comments, and statistics |
-| `tickets:write` | Creating tickets, changing status, and adding comments |
+| `tickets:write` | Creating tickets, changing status, and adding, editing, and deleting its own comments |
 | `emails:read` | Seeing requester emails; without it, `email` and `recipient` are always `null` in responses |
 | `notifications:read` | Reading the outbox, including subjects and bodies, which repeat ticket titles, messages, and notes |
 | `notifications:write` | Requeueing failed notifications and managing suppressed addresses |
@@ -172,11 +250,40 @@ python3 tickets.py token create dashboard --scope tickets:read --expires-in 90
 python3 tickets.py token list
 ```
 
-Scopes and expiry are fixed when a token is created; to change them, create a new
-token and revoke the old one. A token without `emails:read` can still submit a ticket
+Scopes are fixed when a token is created; to change them, create a new token and
+revoke the old one. An expiry can be renewed by [rotating](#rotating-tokens) the
+token. A token without `emails:read` can still submit a ticket
 with an email, and notifications are still sent; the address is only left out of
 what that token is shown, including the response to its own submission. `emails:read`
 grants nothing by itself.
+
+### Rotating tokens
+
+`token rotate NAME` replaces a token's secret and prints the new one, once. The old
+secret stops working on the next request, or after `--grace-period MINUTES` (up to
+10080, one week) so that clients can be switched over without a failed request. Everything else stays with the name: its
+scopes, rate limit, and expiry, the idempotency keys it has sent, its entries in the
+audit log, and the history, comments, and tickets it is recorded as the author of. Use
+it on a schedule, or when a secret may have leaked, instead of creating a token under
+a new name.
+
+```sh
+python3 tickets.py token rotate web-form --grace-period 60
+python3 tickets.py token rotate contractor --expires-in 90
+```
+
+During a grace period both secrets authenticate as the same token, with the same
+scopes, one shared rate limit, and one name in the audit log. Only the secret replaced
+by the latest rotation is kept, so rotating again retires any older one at once;
+rotating with no grace period is how to end one early. Revoking or expiring the token
+refuses both secrets, and renewing an expired token never brings back its old secret.
+`token list` shows until when a previous secret is still accepted.
+
+`--expires-in DAYS` sets a new expiry counted from now; without it the expiry is
+unchanged, so rotating never extends a token's life by accident. An expired token can
+only be rotated with `--expires-in`, which makes it active again. A revoked token
+cannot be rotated. `token list` shows when each token was last rotated. Rotation does
+not reset the token's rate limit, because the budget belongs to the name.
 
 A token keeps exactly the scopes it was created with, so it never gains a scope added
 in a later version. Tokens created before scopes existed keep `tickets:read`,
@@ -209,6 +316,44 @@ Counts are kept in the API process's memory, so they start again when it restart
 and each process counts separately: run one API process (as Docker Compose does), or
 expect each of `uvicorn --workers N` to allow the full limit. The first refused
 request after an accepted one is logged as a warning naming the token.
+
+## Comments
+
+Comments are listed oldest first with their IDs, and can be corrected or removed:
+
+```sh
+python3 tickets.py comments 1
+python3 tickets.py edit-comment 1 3 "Asked for the full logs"
+python3 tickets.py delete-comment 1 4
+```
+
+An edit replaces the text and records when and by whom, which listings show next to
+the comment; saving the same text again records nothing. A deletion empties the
+comment and hides it from listings, keeping only who deleted it and when, so its ID
+is never reused. Neither keeps the replaced text, because the usual reason to remove
+a comment is that it should not have been written, such as a pasted password: the old
+text is overwritten in the database file rather than left in its free space. A
+deleted comment cannot be edited or deleted again, and a comment ID only matches on
+its own ticket. Edits and deletions leave the ticket's status, history, and
+notifications alone. The terminal can change any comment, since anyone who can run it
+can already open the database.
+
+Over HTTP, a token with `tickets:write` can edit or delete only the comments it wrote,
+identified by its name, so a [rotated](#rotating-tokens) token keeps its comments.
+Another author's comment, including one added from the terminal, returns 403 and is
+left unchanged; a missing or deleted comment, or one on another ticket, returns 404.
+
+```sh
+curl -X PATCH http://127.0.0.1:8000/tickets/1/comments/3 \
+  -H "Authorization: Bearer $TICKETS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"body":"Asked for the full logs"}'
+curl -X DELETE http://127.0.0.1:8000/tickets/1/comments/4 -H "Authorization: Bearer $TICKETS_TOKEN"
+```
+
+Responses include `edited_at` and `edited_by`, `null` until a comment is edited and
+`null` in `edited_by` for an edit from the terminal. Both changes appear in the
+[audit log](#audit-log) under the comment's ticket, including refused attempts.
 
 ## Audit log
 
@@ -375,7 +520,7 @@ ticket_backend/
   api_audit.py              middleware that records each authenticated request
   audit.py                  audit log storage, listing, and pruning
   tickets.py                tickets, status history, comments, statistics
-  submissions.py            idempotency keys, scoped to each token, and their pruning
+  submissions.py            idempotency keys for submissions and comments, and their pruning
   tokens.py                 token creation, revocation, and authentication
   ratelimit.py              per-token request limits kept in memory
   notifications.py          outbox queries, delivery, and retries
@@ -396,6 +541,12 @@ the current status, so the update, its history entry, and its notification alway
 agree. SQLite assigns IDs on insert, and writers wait up to five seconds for the lock
 before failing with a storage error.
 
+**Conditional updates.** A ticket's revision is the id of its newest history entry, or
+0 when it has none. A requested revision is compared inside the same immediate
+transaction, after the write lock is taken, so two status changes that both name the
+revision they read cannot both apply: the second sees the history entry the first just
+inserted. Clients that omit the revision keep the previous behavior.
+
 **Idempotent submissions.** A key (`--idempotency-key` or the `Idempotency-Key`
 header, 1–128 ASCII letters, digits, dots, underscores, or hyphens) is saved in
 `ticket_submission_keys` together with the caller and the original response, in the
@@ -413,23 +564,46 @@ as its ticket's creator; keys whose ticket has no recorded creator, because it c
 from the terminal or predates attribution, stay shared by every caller as before, so
 no retry in flight during an upgrade creates a duplicate.
 
-Keys are kept until `keys prune --older-than DAYS` deletes those saved more than the
-given number of days ago, from every caller, so run it on a schedule to keep
-`ticket_submission_keys` from growing with every keyed submission:
+A comment uses the same kind of key. `comment --idempotency-key` and the header on
+`POST /tickets/{id}/comments` save it in `ticket_comment_keys` with the caller and the
+ticket, in the transaction that inserts the comment. Reusing it for the same body
+returns that comment. A different body conflicts, and an invalid comment does not
+reserve its key. The key applies to one ticket, so the same key on another ticket is
+a new comment. A retry does not change the ticket's status, history, or revision.
+
+A status change uses the same kind of key. `status --idempotency-key` and the header on
+`PATCH /tickets/{id}/status` save it in `ticket_status_keys` with the caller, the ticket,
+the status, the note, and the revisions `If-Match` required, in the transaction that
+applies the change. Reusing it for that same request returns the ticket and revision
+from the change. A different request conflicts. The retry does not record history or
+queue a notification, and it does not depend on the revision still being current.
+`*` and an omitted `If-Match` both record that no revision was required.
+
+Keys are kept until `keys prune --older-than DAYS` deletes submission, comment, and
+status keys saved more than the given number of days ago, from every caller, so run it
+on a schedule to keep those tables from growing with every keyed submission, comment,
+or status change:
 
 ```text
 0 3 * * * cd /path/to/ticket-backend && python3 tickets.py keys prune --older-than 30
 ```
 
-Tickets are never deleted, only the ability to replay their submission: a pruned key
-used again, with any content, creates a new ticket instead of returning the original
-or a 409. Choose an age well beyond how long any client keeps retrying one submission.
+Tickets, comments, and history are never deleted, only the ability to replay them: a
+pruned submission key used again, with any content, creates a new ticket instead of
+returning the original or a 409, a pruned comment key adds another comment, and a
+pruned status key applies the change again. Choose an age well beyond how long any
+client keeps retrying one submission, comment, or status change.
 Keys saved by earlier versions have no saved time, so they are pruned by the age of
-their ticket, which was created in the same transaction.
+their ticket, which was created in the same transaction. Comment and status keys always
+have a saved time.
 
 **Authentication.** Tokens are 256-bit random values. Only their SHA-256 hashes are
-stored, so a lost token cannot be recovered, only revoked and replaced under a new
-name. Each token stores its scopes and an optional expiry time next to its hash, and
+stored, so a lost token cannot be recovered, only rotated to a new secret or revoked.
+Rotation replaces the hash in place inside one write transaction, after checking the
+token is not revoked, so a concurrent revocation is never undone. With a grace period
+the replaced hash moves to `previous_token_hash` with its own deadline, and the token
+check looks up either hash through an index on each, so a lookup stays one indexed
+query. Each token stores its scopes and an optional expiry time next to its hash, and
 both are checked on every request, so revocation and expiry apply to the next request.
 Each route depends on one scope, which is checked after the token and before the
 request body or the ticket, so a client without access learns nothing about either.
@@ -459,6 +633,11 @@ crash mid-send or a second sender waits for the retry delay instead of sending a
 at once. Delivery is at least once: a process that stops after sending but before
 recording success sends that message again, with the same `Message-ID`.
 
+**Comment edits.** Edits and deletions take the write lock, check the comment
+belongs to the ticket and has not been deleted, and update it in one transaction.
+Their connections turn on SQLite's `secure_delete`, which zeroes the space the old
+text occupied instead of leaving it readable in free pages.
+
 **Schema upgrades.** Each connection applies `schema.sql`, which creates any missing
 tables and indexes, then adds columns introduced since a database was created.
 Existing rows and column definitions are never rewritten, so databases from earlier
@@ -476,21 +655,26 @@ python scripts/smoke_docker.py   # needs Docker
 ```
 
 The unit tests use temporary databases and cover validation, persistence, schema
-upgrades from older databases, transaction rollback, concurrent writers, idempotent
-retries, their per-token keys, and pruning them, token authentication, scopes, expiry, and rate limits,
-the audit log, the CLI
-and HTTP interfaces, and notification delivery. SMTP tests talk to a small SMTP server
+upgrades from older databases, transaction rollback, concurrent writers, conditional
+status changes, idempotent retries of submissions, status changes, and comments, their
+per-token keys, and pruning them, token authentication, scopes, expiry, rotation, and rate
+limits, comment edits and deletions, the audit log, the CLI and HTTP interfaces, and notification delivery. SMTP tests talk to a small SMTP server
 on 127.0.0.1 inside the test process (`tests/smtp_stub.py`) and never contact a real mail server. The Docker smoke test
 builds the image and checks that the API and CLI containers share data, that a
 read-only token cannot write, see emails, or read the outbox or audit log, that the
 CLI sees requests the API recorded in the audit log, that a token over its rate limit
-gets 429 and is not audited, that the API sees
+gets 429 and is not audited, that a rotated token keeps its idempotency keys and
+accepts its previous secret only during the grace period, that a token can edit
+and delete its own comments but not the terminal's, with the CLI seeing both changes,
+that the API sees
 notifications the CLI sent, that tickets, tokens, and idempotency
 keys survive container recreation, that the CLI's keys are separate from the API
-token's, that the CLI prunes an old key so the API's next retry creates a new ticket,
-that the image runs as a
-non-root user, and that `send-notifications` delivers through the image, skipping an
-address suppressed over HTTP until the CLI removes the suppression. It uses a
+token's, that a repeated comment key returns the original comment and a different body
+is refused, that a repeated status key returns the original ticket and `ETag` and a
+different note is refused, that the CLI prunes an old key so the API's next retry
+creates a new ticket or comment or applies the status change again, that the image runs
+as a non-root user, and that `send-notifications` delivers through the image, skipping
+an address suppressed over HTTP until the CLI removes the suppression. It uses a
 random loopback port and removes only its own Compose project and volume. GitHub
 Actions runs ruff, the unit tests on Python 3.10, 3.11, and 3.14, and the Docker smoke
 test.
@@ -499,9 +683,14 @@ test.
 
 - SQLite serializes writers, so this suits a small team or local use, not a busy
   shared service.
+- A status change that omits `If-Match` or `--if-match` still overwrites a concurrent
+  update. The revision follows status history only, so a comment does not move it.
 - Scopes are coarse (read, write, and emails across all tickets), and neither scopes
   nor rate limits can be changed after a token is created. Tokens travel in plain text
   over HTTP, so keep the API on loopback or behind HTTPS.
+- Requests made with a previous secret during a rotation's grace period are not told
+  apart from requests with the new one, so the audit log cannot show which clients
+  still need updating.
 - Rate limits are per process and reset on restart, so they do not hold across several
   API processes or hosts. Requests without a valid token are not limited; put a proxy
   that limits by address in front of the API if it is exposed.
@@ -509,14 +698,24 @@ test.
   `local`). Entries from before attribution existed have none either.
 - Idempotency keys are deleted only by `keys prune`, which needs an external
   scheduler, and a key pruned while a client is still retrying lets that retry create a
-  duplicate. Keys belong to a token's name, so a replacement token cannot replay keys
-  sent by the one it replaces. Keys saved by earlier versions
-  for tickets with no recorded creator remain shared by every caller.
+  duplicate ticket, apply a status change again, or add another comment. Keys belong to
+  a token's name, so a token created under a new name cannot replay keys sent by the
+  one it replaces; rotate the token instead to keep them. Comment and status keys are
+  also scoped to one ticket. A comment sent without a key is stored again on every
+  retry, and a status change sent without a key is applied again, which can overwrite
+  a newer change when `If-Match` is omitted. Keys saved by earlier versions for tickets
+  with no recorded creator remain shared by every caller.
 - The audit log is written after each request, not in the same transaction, so a
   crash or storage failure between the two leaves a completed request unrecorded.
   Requests without a valid token are not recorded, the client address is the proxy's
   when one is in front of the API, and old rows are deleted only by `audit prune`.
-- Comments cannot be edited or deleted, and a ticket's email cannot be changed.
+- Over HTTP, only a comment's author can change it; there is no moderator scope, so
+  removing someone else's comment needs the terminal. Comments written from the
+  terminal can only be changed there.
+- A ticket's email cannot be changed. Comment edits keep no earlier versions, so a
+  reader cannot see what a comment said before it was edited or deleted. Replaced
+  text is overwritten in the database file, but may survive in backups, in a copy
+  made before the change, or in the filesystem's own free space.
 - Requester emails are stored in plain text in the database, and hidden only from API
   tokens without `emails:read`. An address an SMTP server quotes in a different form
   than the recipient, such as an encoded one, is not hidden from `last_error`.
