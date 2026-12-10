@@ -309,6 +309,7 @@ def main() -> int:
         status, before_move = request(api_address(), f"/tickets/{http_id}", captured=seen)
         assert status == 200 and before_move["status"] == "closed"
         move = {"status": "in_progress", "note": "Working"}
+        history_at_move = len(command("history", http_id))
         moved_tag = {}
         status, moved = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
                                 if_match=seen["ETag"], captured=moved_tag)
@@ -324,7 +325,7 @@ def main() -> int:
             raise AssertionError("API applied a status change when its idempotency key was reused")
         except HTTPError as error:
             assert error.code == 409, f"Expected 409 for a conflicting status key, got {error.code}"
-        assert len(command("history", http_id)) == 3, "Conflicting status key wrote history"
+        assert len(command("history", http_id)) == history_at_move + 1, "Conflicting status key wrote history"
         local_status = command("status", http_id, "closed", "--note", "From the CLI", "--idempotency-key", status_key)
         assert local_status["status"] == "closed", "CLI did not apply its own status key"
         replay_tag = {}
