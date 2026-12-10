@@ -26,6 +26,10 @@ import sqlite3
 with sqlite3.connect("/data/tickets.db") as connection:
     connection.execute("UPDATE ticket_submission_keys SET created_at = datetime('now', '-2 days') "
                        "WHERE owner = 'smoke'")
+    connection.execute("UPDATE ticket_comment_keys SET created_at = datetime('now', '-2 days') "
+                       "WHERE owner = 'smoke'")
+    connection.execute("UPDATE ticket_status_keys SET created_at = datetime('now', '-2 days') "
+                       "WHERE owner = 'smoke'")
 """
 
 
@@ -46,14 +50,19 @@ def main() -> int:
 
     token = None
 
-    def request(base, path, method="GET", payload=None, idempotency_key=None, authorized=True, bearer=None):
+    def request(base, path, method="GET", payload=None, idempotency_key=None, authorized=True, bearer=None,
+                if_match=None, captured=None):
         body = json.dumps(payload).encode() if payload is not None else None
         headers = {"Content-Type": "application/json"} if payload is not None else {}
         if authorized:
             headers["Authorization"] = f"Bearer {bearer or token}"
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
+        if if_match is not None:
+            headers["If-Match"] = if_match
         with urlopen(Request(base + path, data=body, headers=headers, method=method), timeout=5) as response:
+            if captured is not None:
+                captured["ETag"] = response.headers["ETag"]
             content = response.read()
             return response.status, json.loads(content) if content else None
 
@@ -110,6 +119,21 @@ def main() -> int:
         status, audit_log = request(address, f"/audit?token=smoke&ticket_id={http_id}")
         assert status == 200 and [(row["method"], row["status"]) for row in audit_log] == \
             [("PATCH", 200), ("POST", 201), ("POST", 201)], "API did not show the token's audited requests"
+        seen = {}
+        status, current = request(address, f"/tickets/{http_id}", captured=seen)
+        assert status == 200 and current["status"] == "closed" and seen.get("ETag", "").startswith('"'), \
+            f"Ticket response did not include an ETag: {seen}"
+        status, repeated = request(address, f"/tickets/{http_id}/status", "PATCH",
+                                   {"status": "closed", "note": "Again"}, if_match=seen["ETag"])
+        assert status == 200 and repeated["status"] == "closed", "Matching If-Match rejected a current revision"
+        try:
+            request(address, f"/tickets/{http_id}/status", "PATCH", {"status": "open", "note": "stale"},
+                    if_match='"0"')
+            raise AssertionError("API applied a status change with a stale If-Match")
+        except HTTPError as error:
+            assert error.code == 412 and error.headers["ETag"] == seen["ETag"], \
+                f"Expected 412 with the current ETag, got {error.code} {error.headers.get('ETag')}"
+        assert command("show", http_id)["status"] == "closed", "Stale If-Match changed the ticket"
         limited = command("token", "create", "smoke-limited", "--scope", "tickets:read", "--rate-limit", "2")["token"]
         for _ in range(2):
             assert request(address, "/stats", bearer=limited)[0] == 200, "Token was refused within its rate limit"
@@ -153,6 +177,20 @@ def main() -> int:
         assert command("comments", http_id) == [local_comment], "CLI still listed a deleted comment"
         command("delete-comment", http_id, str(local_comment["id"]))
         assert command("comments", http_id) == [], "CLI did not delete a comment"
+        comment_key = "comment-" + key
+        status, noted = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
+                                comment_key)
+        assert status == 201 and noted["author"] == "smoke"
+        status, repeated_note = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
+                                        comment_key)
+        assert status == 201 and repeated_note == noted, "Comment retry did not return the original"
+        try:
+            request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Different note"}, comment_key)
+            raise AssertionError("API added a comment when its idempotency key was reused for a different body")
+        except HTTPError as error:
+            assert error.code == 409, f"Expected 409 for a conflicting comment key, got {error.code}"
+        bodies = [row["body"] for row in command("comments", http_id)]
+        assert bodies == ["Keyed note"], f"Conflicting comment key wrote a comment: {bodies}"
         status, restored = request(api_address(), f"/tickets/{http_id}")
         assert status == 200 and restored["status"] == "closed"
         status, replayed = request(api_address(), "/tickets", "POST", payload, key)
@@ -189,6 +227,40 @@ def main() -> int:
         assert local["id"] not in (created["id"], submitted["id"]), "CLI shared an API token's idempotency key"
         status, replayed = request(api_address(), "/tickets", "POST", payload, key)
         assert status == 201 and replayed == submitted, "CLI key changed the token's replay"
+        local_comment = command("comment", http_id, "Same key as the token", "--idempotency-key", comment_key)
+        assert local_comment["id"] != noted["id"], "CLI shared an API token's comment key"
+        status, replayed_note = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
+                                        comment_key)
+        assert status == 201 and replayed_note == noted, "CLI comment key changed the token's replay"
+        status_key = "status-" + key
+        seen = {}
+        status, before_move = request(api_address(), f"/tickets/{http_id}", captured=seen)
+        assert status == 200 and before_move["status"] == "closed"
+        move = {"status": "in_progress", "note": "Working"}
+        moved_tag = {}
+        status, moved = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                if_match=seen["ETag"], captured=moved_tag)
+        assert status == 200 and moved["status"] == "in_progress" and moved_tag.get("ETag", "").startswith('"')
+        repeated_tag = {}
+        status, repeated_move = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                        if_match=seen["ETag"], captured=repeated_tag)
+        assert status == 200 and repeated_move == moved and repeated_tag["ETag"] == moved_tag["ETag"], \
+            "Status retry did not return the original response"
+        try:
+            request(api_address(), f"/tickets/{http_id}/status", "PATCH",
+                    {"status": "in_progress", "note": "Different"}, status_key, if_match=seen["ETag"])
+            raise AssertionError("API applied a status change when its idempotency key was reused")
+        except HTTPError as error:
+            assert error.code == 409, f"Expected 409 for a conflicting status key, got {error.code}"
+        assert len(command("history", http_id)) == 3, "Conflicting status key wrote history"
+        local_status = command("status", http_id, "closed", "--note", "From the CLI", "--idempotency-key", status_key)
+        assert local_status["status"] == "closed", "CLI did not apply its own status key"
+        replay_tag = {}
+        status, replayed_move = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                        if_match=seen["ETag"], captured=replay_tag)
+        assert status == 200 and replayed_move == moved and replay_tag["ETag"] == moved_tag["ETag"], \
+            "Status retry followed a later change"
+        assert command("show", http_id)["status"] == "closed", "Status retry changed the current ticket"
         # Rotation keeps the token's name, so its keys still replay; the grace period keeps the old secret working.
         rotated = command("token", "rotate", "smoke", "--grace-period", "5")
         assert rotated["name"] == "smoke" and rotated["previous_valid_until"], "CLI did not rotate with a grace period"
@@ -206,18 +278,32 @@ def main() -> int:
         assert request(api_address(), "/stats")[0] == 200, "API refused the rotated token"
         assert command("keys", "prune", "--older-than", "1") == {"deleted": 0}, "Pruning deleted fresh keys"
         run("run", "--rm", "-T", "--entrypoint", "python", "tickets", "-c", AGE_TOKEN_KEYS)
-        assert command("keys", "prune", "--older-than", "1") == {"deleted": 1}, "CLI did not prune the old key"
+        assert command("keys", "prune", "--older-than", "1") == {"deleted": 3}, "CLI did not prune the old keys"
         status, renewed = request(api_address(), "/tickets", "POST", payload, key)
         assert status == 201 and renewed["id"] != submitted["id"], "API replayed a pruned idempotency key"
+        status, renewed_note = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
+                                       comment_key)
+        assert status == 201 and renewed_note["id"] != noted["id"], "API replayed a pruned comment key"
+        history_before = len(command("history", http_id))
+        current = {}
+        status, _closed = request(api_address(), f"/tickets/{http_id}", captured=current)
+        assert status == 200 and _closed["status"] == "closed"
+        # The saved key required the older ETag. Reusing the key with the current one applies only after pruning;
+        # otherwise it conflicts and leaves the ticket closed.
+        status, renewed_move = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                       if_match=current["ETag"])
+        assert status == 200 and renewed_move["status"] == "in_progress", "Pruned status key was not applied"
+        assert len(command("history", http_id)) == history_before + 1, "API replayed a pruned status key"
         command("token", "revoke", "smoke")
         try:
             request(api_address(), "/stats")
             raise AssertionError("API accepted a revoked token")
         except HTTPError as error:
             assert error.code == 401, f"Expected 401 for a revoked token, got {error.code}"
-        print("Docker CLI/API sharing, API tokens with scopes and rotation, status attribution, comment edits, "
-              "the audit log, rate limits, notification outbox, its API, and SMTP delivery, persistent per-token "
-              "retries and key pruning, container recreation, and non-root execution passed.")
+        print("Docker CLI/API sharing, API tokens with scopes and rotation, status attribution, conditional status "
+              "updates, comment edits, the audit log, rate limits, "
+              "notification outbox, its API, and SMTP delivery, persistent per-token retries, comment retries, "
+              "status retries, and key pruning, container recreation, and non-root execution passed.")
         return 0
     except subprocess.CalledProcessError as error:
         print(error.stderr, file=sys.stderr)
