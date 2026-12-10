@@ -243,6 +243,21 @@ def main() -> int:
         assert status == 200 and replayed_move == moved and replay_tag["ETag"] == moved_tag["ETag"], \
             "Status retry followed a later change"
         assert command("show", http_id)["status"] == "closed", "Status retry changed the current ticket"
+        # Rotation keeps the token's name, so its keys still replay; the grace period keeps the old secret working.
+        rotated = command("token", "rotate", "smoke", "--grace-period", "5")
+        assert rotated["name"] == "smoke" and rotated["previous_valid_until"], "CLI did not rotate with a grace period"
+        for secret in (token, rotated["token"]):
+            assert request(api_address(), "/stats", bearer=secret)[0] == 200, "A secret was refused during the grace"
+        status, replayed = request(api_address(), "/tickets", "POST", payload, key, bearer=rotated["token"])
+        assert status == 201 and replayed == submitted, "Rotated token lost its idempotency keys"
+        previous, token = token, command("token", "rotate", "smoke")["token"]
+        for secret in (previous, rotated["token"]):
+            try:
+                request(api_address(), "/stats", bearer=secret)
+                raise AssertionError("API accepted a secret retired by rotation")
+            except HTTPError as error:
+                assert error.code == 401, f"Expected 401 for a retired secret, got {error.code}"
+        assert request(api_address(), "/stats")[0] == 200, "API refused the rotated token"
         assert command("keys", "prune", "--older-than", "1") == {"deleted": 0}, "Pruning deleted fresh keys"
         run("run", "--rm", "-T", "--entrypoint", "python", "tickets", "-c", AGE_TOKEN_KEYS)
         assert command("keys", "prune", "--older-than", "1") == {"deleted": 3}, "CLI did not prune the old keys"
@@ -267,8 +282,8 @@ def main() -> int:
             raise AssertionError("API accepted a revoked token")
         except HTTPError as error:
             assert error.code == 401, f"Expected 401 for a revoked token, got {error.code}"
-        print("Docker CLI/API sharing, API tokens with scopes, status attribution, conditional status updates, "
-              "the audit log, rate limits, "
+        print("Docker CLI/API sharing, API tokens with scopes and rotation, status attribution, conditional status "
+              "updates, the audit log, rate limits, "
               "notification outbox, its API, and SMTP delivery, persistent per-token retries, comment retries, "
               "status retries, and key pruning, container recreation, and non-root execution passed.")
         return 0
