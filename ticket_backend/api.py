@@ -1,8 +1,9 @@
-"""The HTTP API. Run it with `uvicorn ticket_backend.api:app`; every route except /health needs a bearer token.
+"""The HTTP API. Run it with `uvicorn ticket_backend.api:app`; routes other than /health and /unsubscribe need a token.
 
 Each route also needs one scope on that token, and requester emails, including notification recipients, are shown
-only to tokens with emails:read. Each token is limited to a number of requests per minute, and every request made
-with a valid token within that limit is recorded in the audit log.
+only to tokens with emails:read. A token can edit or delete only the comments it wrote. Each token is limited to a
+number of requests per minute, and every request made with a valid token within that limit is recorded in the audit
+log.
 """
 
 import logging
@@ -21,25 +22,57 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ticket_backend import __version__
 from ticket_backend.api_audit import record_requests
+from ticket_backend.api_unsubscribe import unsubscribe_routes
 from ticket_backend.audit import list_audit, summarize_audit
 from ticket_backend.database import DEFAULT_DATABASE
 from ticket_backend.notifications import (
     NotificationNotFoundError, NotificationStateError, get_notification, list_notifications, retry_notifications,
 )
 from ticket_backend.ratelimit import RateLimiter, rate_limit_from_environment, require_rate_limit
+from ticket_backend.submissions import status_key_revision
+from ticket_backend.suppressions import (
+    SuppressionNotFoundError, list_suppressions, remove_suppression, suppress_address,
+)
 from ticket_backend.tickets import (
-    IdempotencyConflictError, TicketNotFoundError, add_comment, create_ticket, get_ticket, list_comments,
-    list_tickets, set_status, statistics, ticket_history,
+    CommentNotFoundError, CommentPermissionError, IdempotencyConflictError, StaleTicketError, TicketNotFoundError,
+    add_comment, create_ticket, delete_comment, edit_comment, list_comments, list_tickets, set_status,
+    statistics, ticket_history, ticket_state,
 )
 from ticket_backend.tokens import token_access
+from ticket_backend.unsubscribe import require_secret, secret_from_environment
 
 
 Status = Literal["open", "in_progress", "closed"]
 NotificationStatus = Literal["pending", "sent", "failed"]
 TicketId = Annotated[int, PathParameter(gt=0)]
 NotificationId = Annotated[int, PathParameter(gt=0)]
+CommentId = Annotated[int, PathParameter(gt=0)]
 bearer = HTTPBearer(auto_error=False, description="A token from `tickets.py token create NAME`.")
 logger = logging.getLogger(__name__)
+# A strong entity tag, optionally weakened, whose opaque value is the ticket revision.
+_ENTITY_TAG = re.compile(r'^(?:W/)?"(0|[1-9][0-9]{0,18})"$')
+
+
+def entity_tag(revision: int) -> str:
+    """Return the ETag for a ticket revision, such as `"3"`."""
+    return f'"{revision}"'
+
+
+def revisions_from_if_match(header: str) -> tuple[int, ...] | None:
+    """Parse an If-Match header into revisions, or None when it is * so any current revision matches."""
+    value = header.strip()
+    if value == "*":
+        return None
+    revisions = []
+    for part in value.split(","):
+        match = _ENTITY_TAG.fullmatch(part.strip())
+        if match is None:
+            raise ValueError('If-Match must be *, or one or more quoted revisions such as "3".')
+        revision = int(match.group(1))
+        if revision > 2**63 - 1:
+            raise ValueError('If-Match must be *, or one or more quoted revisions such as "3".')
+        revisions.append(revision)
+    return tuple(revisions)
 
 
 class TicketInput(BaseModel):
@@ -87,6 +120,9 @@ class CommentOutput(BaseModel):
     body: str
     author: str | None
     created_at: str
+    edited_at: Annotated[str | None, Field(description="When the text was last changed, or null if it never was.")]
+    edited_by: Annotated[str | None, Field(description="The token that last changed the text, or null for the "
+                                                       "terminal.")]
 
 
 class StatsOutput(BaseModel):
@@ -107,6 +143,24 @@ class NotificationOutput(BaseModel):
     last_error: str | None
     next_attempt_at: str
     sent_at: str | None
+    created_at: str
+
+
+SuppressionId = Annotated[int, PathParameter(gt=0)]
+
+
+class SuppressionInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    address: str = Field(min_length=1, max_length=254, strict=True)
+
+
+class SuppressionOutput(BaseModel):
+    id: int
+    address: Annotated[str | None, Field(description="The suppressed address, or null when the token does not have "
+                                                     "the emails:read scope.")]
+    reason: Annotated[str, Field(description="refused after a permanent SMTP refusal, or manual.")]
+    detail: Annotated[str | None, Field(description="The server's reply for a refusal.")]
+    notification_id: Annotated[int | None, Field(description="The notification that was refused.")]
     created_at: str
 
 
@@ -146,23 +200,42 @@ class RetryInput(BaseModel):
     )
 
 
-def create_app(database: Path | None = None, *, rate_limit: int | None = None) -> FastAPI:
+def create_app(
+    database: Path | None = None, *, rate_limit: int | None = None, unsubscribe_secret: str | None = None,
+) -> FastAPI:
     """Build the API for one database, defaulting to TICKETS_DATABASE or the project's tickets.db.
 
     rate_limit is the requests per minute allowed to a token without its own limit, defaulting to TICKETS_RATE_LIMIT
-    or 120; 0 turns that default off.
+    or 120; 0 turns that default off. unsubscribe_secret verifies unsubscribe links, defaulting to
+    TICKETS_UNSUBSCRIBE_SECRET; without one, every unsubscribe link is refused.
     """
     database = Path(database if database is not None else os.environ.get("TICKETS_DATABASE", DEFAULT_DATABASE))
     default_limit = rate_limit_from_environment() if rate_limit is None else require_rate_limit(rate_limit)
     limiter = RateLimiter()
+    if unsubscribe_secret is None:
+        unsubscribe_secret = secret_from_environment()
+    else:
+        unsubscribe_secret = require_secret(unsubscribe_secret)
     app = FastAPI(title="Ticket Backend", version=__version__)
 
     @app.exception_handler(TicketNotFoundError)
     async def missing_ticket(_request: Request, error: TicketNotFoundError):
         return JSONResponse(status_code=404, content={"detail": str(error)})
 
+    @app.exception_handler(CommentNotFoundError)
+    async def missing_comment(_request: Request, error: CommentNotFoundError):
+        return JSONResponse(status_code=404, content={"detail": str(error)})
+
+    @app.exception_handler(CommentPermissionError)
+    async def someone_elses_comment(_request: Request, error: CommentPermissionError):
+        return JSONResponse(status_code=403, content={"detail": str(error)})
+
     @app.exception_handler(NotificationNotFoundError)
     async def missing_notification(_request: Request, error: NotificationNotFoundError):
+        return JSONResponse(status_code=404, content={"detail": str(error)})
+
+    @app.exception_handler(SuppressionNotFoundError)
+    async def missing_suppression(_request: Request, error: SuppressionNotFoundError):
         return JSONResponse(status_code=404, content={"detail": str(error)})
 
     @app.exception_handler(NotificationStateError)
@@ -172,6 +245,11 @@ def create_app(database: Path | None = None, *, rate_limit: int | None = None) -
     @app.exception_handler(IdempotencyConflictError)
     async def conflicting_submission(_request: Request, error: IdempotencyConflictError):
         return JSONResponse(status_code=409, content={"detail": str(error)})
+
+    @app.exception_handler(StaleTicketError)
+    async def stale_ticket(_request: Request, error: StaleTicketError):
+        return JSONResponse(status_code=412, content={"detail": str(error)},
+                            headers={"ETag": entity_tag(error.revision)})
 
     @app.exception_handler(ValueError)
     async def invalid_value(_request: Request, error: ValueError):
@@ -185,6 +263,7 @@ def create_app(database: Path | None = None, *, rate_limit: int | None = None) -
     app.add_exception_handler(OSError, unavailable_storage)
 
     record_requests(app, database)
+    unsubscribe_routes(app, database, unsubscribe_secret)
 
     def caller(
         request: Request, credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
@@ -230,6 +309,14 @@ def create_app(database: Path | None = None, *, rate_limit: int | None = None) -
             error = re.sub(re.escape(notification["recipient"]), "[hidden]", error, flags=re.IGNORECASE)
         return {**notification, "recipient": None, "last_error": error}
 
+    def shown_suppression(suppression: dict, access: dict) -> dict:
+        if "emails:read" in access["scopes"]:
+            return suppression
+        detail = suppression["detail"]
+        if detail is not None:
+            detail = re.sub(re.escape(suppression["address"]), "[hidden]", detail, flags=re.IGNORECASE)
+        return {**suppression, "address": None, "detail": detail}
+
     # Every route except /health requires a token; FastAPI reuses the result within a request.
     protected = APIRouter(dependencies=[Depends(caller)],
                           responses={401: {"description": "Missing, unknown, revoked, or expired API token"},
@@ -271,24 +358,72 @@ def create_app(database: Path | None = None, *, rate_limit: int | None = None) -
                 for ticket in list_tickets(database, limit, offset=offset, status=status, search=search)]
 
     @protected.get("/tickets/{ticket_id}", response_model=TicketOutput)
-    def show(ticket_id: TicketId, access: Annotated[dict, Depends(reader)]):
-        return shown(get_ticket(ticket_id, database), access)
+    def show(ticket_id: TicketId, response: Response, access: Annotated[dict, Depends(reader)]):
+        """The ETag is the ticket's revision, the quoted id of its latest history entry."""
+        ticket, revision = ticket_state(ticket_id, database)
+        response.headers["ETag"] = entity_tag(revision)
+        return shown(ticket, access)
 
-    @protected.patch("/tickets/{ticket_id}/status", response_model=TicketOutput)
-    def change_status(ticket_id: TicketId, payload: StatusInput, access: Annotated[dict, Depends(writer)]):
-        return shown(set_status(ticket_id, payload.status, database, note=payload.note, author=access["name"]), access)
+    @protected.patch("/tickets/{ticket_id}/status", response_model=TicketOutput,
+                     responses={409: {"description": "This token already used the key for a different status change "
+                                                    "on this ticket"},
+                                412: {"description": "If-Match does not name the ticket's current revision"}})
+    def change_status(
+        ticket_id: TicketId, payload: StatusInput, response: Response, access: Annotated[dict, Depends(writer)],
+        if_match: Annotated[str | None, Header(
+            description='The ticket\'s current ETag, a comma-separated list of them, or *. '
+                        'Omit to overwrite the status unconditionally. Example: "3".'
+        )] = None,
+        idempotency_key: Annotated[str | None, Header(
+            description="Reuse for retries of one status change on this ticket; each token has its own keys. "
+                        "1-128 ASCII letters, digits, dots, underscores, or hyphens."
+        )] = None,
+    ):
+        revisions = None if if_match is None else revisions_from_if_match(if_match)
+        ticket = set_status(ticket_id, payload.status, database, note=payload.note, author=access["name"],
+                            revisions=revisions, idempotency_key=idempotency_key)
+        # A keyed retry repeats the revision from that change. Reading it again would name whatever is current.
+        if idempotency_key is None:
+            _current, revision = ticket_state(ticket_id, database)
+        else:
+            revision = status_key_revision(idempotency_key, access["name"], ticket_id, database)
+        response.headers["ETag"] = entity_tag(revision)
+        return shown(ticket, access)
 
     @protected.get("/tickets/{ticket_id}/history", response_model=list[EventOutput], dependencies=[Depends(reader)])
     def history(ticket_id: TicketId):
         return ticket_history(ticket_id, database)
 
-    @protected.post("/tickets/{ticket_id}/comments", status_code=201, response_model=CommentOutput)
-    def comment(ticket_id: TicketId, payload: CommentInput, access: Annotated[dict, Depends(writer)]):
-        return add_comment(ticket_id, payload.body, database, author=access["name"])
+    @protected.post("/tickets/{ticket_id}/comments", status_code=201, response_model=CommentOutput,
+                    responses={409: {"description": "This token already used the key for a different comment "
+                                                    "on this ticket"}})
+    def comment(
+        ticket_id: TicketId,
+        payload: CommentInput,
+        access: Annotated[dict, Depends(writer)],
+        idempotency_key: Annotated[str | None, Header(
+            description="Reuse for retries of one comment on this ticket; each token has its own keys. "
+                        "1-128 ASCII letters, digits, dots, underscores, or hyphens."
+        )] = None,
+    ):
+        return add_comment(ticket_id, payload.body, database, author=access["name"], idempotency_key=idempotency_key)
 
     @protected.get("/tickets/{ticket_id}/comments", response_model=list[CommentOutput], dependencies=[Depends(reader)])
     def comments(ticket_id: TicketId):
         return list_comments(ticket_id, database)
+
+    changeable = {403: {"description": "The token lacks the scope, or the comment was written by someone else"},
+                  404: {"description": "No such ticket, or no comment with this ID on it"}}
+
+    @protected.patch("/tickets/{ticket_id}/comments/{comment_id}", response_model=CommentOutput, responses=changeable)
+    def change_comment(ticket_id: TicketId, comment_id: CommentId, payload: CommentInput,
+                       access: Annotated[dict, Depends(writer)]):
+        return edit_comment(ticket_id, comment_id, payload.body, database, author=access["name"])
+
+    @protected.delete("/tickets/{ticket_id}/comments/{comment_id}", status_code=204, responses=changeable)
+    def remove_comment(ticket_id: TicketId, comment_id: CommentId, access: Annotated[dict, Depends(writer)]):
+        delete_comment(ticket_id, comment_id, database, author=access["name"])
+        return Response(status_code=204)
 
     @protected.get("/stats", response_model=StatsOutput, dependencies=[Depends(reader)])
     def stats():
@@ -316,6 +451,24 @@ def create_app(database: Path | None = None, *, rate_limit: int | None = None) -
     def retry(access: Annotated[dict, Depends(outbox_writer)], payload: RetryInput | None = None):
         ids = payload.ids if payload is not None else None
         return [shown_notification(row, access) for row in retry_notifications(database, ids)]
+
+    @protected.get("/suppressions", response_model=list[SuppressionOutput])
+    def suppressions(
+        access: Annotated[dict, Depends(outbox_reader)],
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ):
+        return [shown_suppression(row, access) for row in list_suppressions(database, limit, offset=offset)]
+
+    @protected.post("/suppressions", status_code=201, response_model=SuppressionOutput)
+    def suppress(payload: SuppressionInput, access: Annotated[dict, Depends(outbox_writer)]):
+        return shown_suppression(suppress_address(payload.address, database), access)
+
+    # Suppressions are removed by ID, so no address appears in a path or in the audit log.
+    @protected.delete("/suppressions/{suppression_id}", response_model=SuppressionOutput,
+                      responses={404: {"description": "No suppression has this ID"}})
+    def unsuppress(suppression_id: SuppressionId, access: Annotated[dict, Depends(outbox_writer)]):
+        return shown_suppression(remove_suppression(database, suppression_id=suppression_id), access)
 
     @protected.get("/audit", response_model=list[AuditOutput], dependencies=[Depends(auditor)])
     def audit_log(

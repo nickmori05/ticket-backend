@@ -8,17 +8,25 @@ import sys
 
 from ticket_backend.audit import list_audit, prune_audit, summarize_audit
 from ticket_backend.database import DEFAULT_DATABASE
-from ticket_backend.mailer import DeliveryError, SmtpSender, settings_from_environment
+from ticket_backend.mailer import (
+    DeliveryError, SmtpSender, settings_from_environment, unsubscribe_links_from_environment,
+)
 from ticket_backend.notifications import (
     NOTIFICATION_STATUSES, NotificationNotFoundError, count_due_notifications, deliver_notifications,
     list_notifications, prune_notifications, retry_notifications,
 )
-from ticket_backend.submissions import prune_submission_keys
-from ticket_backend.tickets import (
-    STATUSES, IdempotencyConflictError, TicketNotFoundError, add_comment, create_ticket, get_ticket, list_comments,
-    list_tickets, set_status, statistics, ticket_history,
+from ticket_backend.submissions import prune_submission_keys, status_key_revision
+from ticket_backend.suppressions import (
+    SuppressionNotFoundError, list_suppressions, remove_suppression, suppress_address,
 )
-from ticket_backend.tokens import SCOPES, TokenNotFoundError, create_token, list_tokens, revoke_token
+from ticket_backend.tickets import (
+    STATUSES, CommentNotFoundError, IdempotencyConflictError, StaleTicketError, TicketNotFoundError, add_comment,
+    create_ticket, delete_comment, edit_comment, get_ticket, list_comments, list_tickets, set_status, statistics,
+    ticket_history, ticket_state,
+)
+from ticket_backend.tokens import (
+    MAX_GRACE_MINUTES, SCOPES, TokenNotFoundError, create_token, list_tokens, revoke_token, rotate_token,
+)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -45,13 +53,28 @@ def parser() -> argparse.ArgumentParser:
     status.add_argument("id", type=int)
     status.add_argument("status", choices=STATUSES)
     status.add_argument("--note", default="", help="Reason for this change (up to 500 characters)")
+    status.add_argument("--if-match", type=int, metavar="REVISION",
+                        help="Change the status only if the latest history entry still has this id")
+    status.add_argument("--idempotency-key",
+                        help="Reuse this key when retrying the same status change on this ticket "
+                             "(separate from API tokens' keys)")
     history = commands.add_parser("history", help="Show a ticket's recorded changes")
     history.add_argument("id", type=int)
     comment = commands.add_parser("comment", help="Add a comment to a ticket")
     comment.add_argument("id", type=int)
     comment.add_argument("body", help="Comment text (up to 5000 characters)")
+    comment.add_argument("--idempotency-key",
+                         help="Reuse this key when retrying the same comment on this ticket "
+                              "(separate from API tokens' keys)")
     comments = commands.add_parser("comments", help="Show a ticket's comments")
     comments.add_argument("id", type=int)
+    edit = commands.add_parser("edit-comment", help="Replace a comment's text; the old text is not kept")
+    edit.add_argument("id", type=int)
+    edit.add_argument("comment_id", type=int)
+    edit.add_argument("body", help="New comment text (up to 5000 characters)")
+    delete = commands.add_parser("delete-comment", help="Delete a comment's text and hide it from listings")
+    delete.add_argument("id", type=int)
+    delete.add_argument("comment_id", type=int)
     commands.add_parser("stats", help="Count tickets by status")
     outbox = commands.add_parser("outbox", help="Show queued notification emails, oldest first")
     outbox.add_argument("--status", choices=NOTIFICATION_STATUSES)
@@ -66,6 +89,15 @@ def parser() -> argparse.ArgumentParser:
     retry.add_argument("ids", type=int, nargs="*", metavar="ID", help="Notifications to requeue; default all failed")
     prune = commands.add_parser("prune-notifications", help="Delete notifications sent more than a number of days ago")
     prune.add_argument("--older-than", type=int, required=True, metavar="DAYS")
+    suppressions = commands.add_parser("suppressions", help="Manage addresses that notifications are not sent to")
+    suppression_actions = suppressions.add_subparsers(dest="action", required=True)
+    suppressions_list = suppression_actions.add_parser("list", help="Show suppressed addresses, newest first")
+    suppressions_list.add_argument("--limit", type=int, default=20)
+    suppressions_list.add_argument("--offset", type=int, default=0)
+    suppressions_add = suppression_actions.add_parser("add", help="Stop sending notifications to an address")
+    suppressions_add.add_argument("address")
+    suppressions_remove = suppression_actions.add_parser("remove", help="Send notifications to an address again")
+    suppressions_remove.add_argument("address")
     token = commands.add_parser("token", help="Manage API tokens")
     actions = token.add_subparsers(dest="action", required=True)
     token_create = actions.add_parser("create", help="Create a token; it is shown only once")
@@ -79,6 +111,13 @@ def parser() -> argparse.ArgumentParser:
     actions.add_parser("list", help="Show tokens with their scopes and whether they are active")
     token_revoke = actions.add_parser("revoke", help="Stop a token from authenticating")
     token_revoke.add_argument("name")
+    token_rotate = actions.add_parser("rotate", help="Replace a token's secret, keeping its name and scopes")
+    token_rotate.add_argument("name")
+    token_rotate.add_argument("--expires-in", type=int, metavar="DAYS",
+                              help="Set a new expiry this many days from now (default: keep the current one)")
+    token_rotate.add_argument("--grace-period", type=int, default=0, metavar="MINUTES",
+                              help=f"Keep accepting the previous token for up to {MAX_GRACE_MINUTES} minutes "
+                                   "(default: 0, refuse it at once)")
     audit = commands.add_parser("audit", help="Review or prune the log of API requests")
     audit_actions = audit.add_subparsers(dest="action", required=True)
     audit_list = audit_actions.add_parser("list", help="Show recorded API requests, newest first")
@@ -109,6 +148,8 @@ def display(command: str, result, action: str | None = None) -> None:
         if result.get("email"):
             print(f"Contact: {result['email']}")
         print(f"Created: {result['created_at']} UTC")
+        if "revision" in result:
+            print(f"Revision: {result['revision']}")
     elif command == "list":
         if not result:
             print("No tickets found.")
@@ -124,11 +165,16 @@ def display(command: str, result, action: str | None = None) -> None:
                 print(f"  {row['note']}")
     elif command == "comment":
         print(f"Comment #{result['id']} added to ticket #{result['ticket_id']}")
+    elif command == "edit-comment":
+        print(f"Comment #{result['id']} on ticket #{result['ticket_id']} saved.")
+    elif command == "delete-comment":
+        print(f"Comment #{result['id']} deleted from ticket #{result['ticket_id']}.")
     elif command == "comments":
         if not result:
             print("No comments on this ticket.")
         for row in result:
-            print(f"{row['created_at']} UTC, {row['author'] or 'local'}:")
+            edited = f" (edited {row['edited_at']} UTC by {row['edited_by'] or 'local'})" if row["edited_at"] else ""
+            print(f"#{row['id']} {row['created_at']} UTC, {row['author'] or 'local'}{edited}:")
             print(f"  {row['body']}")
     elif command == "outbox":
         if not result:
@@ -147,6 +193,17 @@ def display(command: str, result, action: str | None = None) -> None:
             print(f"#{row['id']} requeued for {row['recipient']}: {row['subject']}")
     elif command == "prune-notifications":
         print(f"Deleted {result['deleted']} sent notification" + ("." if result["deleted"] == 1 else "s."))
+    elif command == "suppressions" and action == "list":
+        if not result:
+            print("No suppressed addresses.")
+        for row in result:
+            print(f"#{row['id']} {row['address']} ({row['reason']}, {row['created_at']} UTC)")
+            if row["detail"]:
+                print(f"  {row['detail']}")
+    elif command == "suppressions" and action == "add":
+        print(f"Notifications to {result['address']} are suppressed ({result['reason']}, {result['created_at']} UTC).")
+    elif command == "suppressions":
+        print(f"Removed the suppression for {result['address']}; retry its failed notifications to send them.")
     elif command == "stats":
         print(f"Total: {result['total']}")
         for status, count in result["by_status"].items():
@@ -174,13 +231,17 @@ def display(command: str, result, action: str | None = None) -> None:
         print(f"Deleted {result['deleted']} recorded API request" + ("." if result["deleted"] == 1 else "s."))
     elif command == "keys":
         print(f"Deleted {result['deleted']} idempotency key" + ("." if result["deleted"] == 1 else "s."))
-    elif action == "create":
-        print(f"Token for {result['name']}: {result['token']}")
+    elif action in ("create", "rotate"):
+        print(f"{'New token' if action == 'rotate' else 'Token'} for {result['name']}: {result['token']}")
         print(f"Scopes: {' '.join(result['scopes'])}")
         if result["rate_limit"] is not None:
             print(f"Rate limit: {'none' if result['rate_limit'] == 0 else rate_limit_text(result['rate_limit'])}")
         if result["expires_at"]:
             print(f"Expires: {result['expires_at']} UTC")
+        if action == "rotate" and result["previous_valid_until"]:
+            print(f"The previous token works until {result['previous_valid_until']} UTC.")
+        elif action == "rotate":
+            print("The previous token no longer works.")
         print("Store it now; it cannot be shown again.")
     elif action == "list":
         if not result:
@@ -191,6 +252,10 @@ def display(command: str, result, action: str | None = None) -> None:
                 details.append(f"revoked {row['revoked_at']} UTC")
             elif row["expires_at"]:
                 details.append(f"{'expired' if row['state'] == 'expired' else 'expires'} {row['expires_at']} UTC")
+            if row["rotated_at"]:
+                details.append(f"rotated {row['rotated_at']} UTC")
+            if row["previous_valid_until"] and row["state"] == "active":
+                details.append(f"previous token until {row['previous_valid_until']} UTC")
             if row["rate_limit"] is not None:
                 details.append(rate_limit_text(row["rate_limit"]))
             print(f"{row['name']} [{row['state']}] {' '.join(row['scopes'])} ({', '.join(details)})")
@@ -210,13 +275,14 @@ def send_notifications(args: argparse.Namespace) -> dict:
     """Send one batch of due notifications over SMTP and return the delivery counts."""
     # Settings and arguments are checked, and the server reached, before any notification is claimed.
     settings = settings_from_environment()
+    unsubscribe = unsubscribe_links_from_environment()
     if not 1 <= args.limit <= 100:
         raise ValueError("Limit must be between 1 and 100.")
     if args.max_attempts < 1 or args.retry_delay < 0:
         raise ValueError("Maximum attempts must be positive and the retry delay must not be negative.")
     if count_due_notifications(args.database) == 0:
         return {"sent": 0, "retrying": 0, "failed": 0}
-    with SmtpSender(settings) as sender:
+    with SmtpSender(settings, unsubscribe) as sender:
         return deliver_notifications(sender, args.database, limit=args.limit,
                                      max_attempts=args.max_attempts, retry_delay=args.retry_delay)
 
@@ -224,8 +290,9 @@ def send_notifications(args: argparse.Namespace) -> dict:
 def main(argv: list[str] | None = None) -> int:
     """Run one command and return its exit code.
 
-    0 means success, 1 a missing ticket, token, or notification, 2 invalid input or a storage error, 3 a reused
-    submission key with different content, 4 an unavailable SMTP server, and 130 cancellation.
+    0 means success, 1 a missing ticket, comment, token, notification, or suppression, 2 invalid input or a storage
+    error, 3 a reused idempotency key with different content, 4 an unavailable SMTP server, 5 a status change whose
+    revision is no longer current, and 130 cancellation.
     """
     args = parser().parse_args(argv)
     try:
@@ -242,13 +309,19 @@ def main(argv: list[str] | None = None) -> int:
             result = list_tickets(args.database, args.limit, offset=args.offset,
                                   status=args.status, search=args.search)
         elif args.command == "status":
-            result = set_status(args.id, args.status, args.database, note=args.note)
+            revisions = None if args.if_match is None else (args.if_match,)
+            result = set_status(args.id, args.status, args.database, note=args.note, revisions=revisions,
+                                idempotency_key=args.idempotency_key)
         elif args.command == "history":
             result = ticket_history(args.id, args.database)
         elif args.command == "comment":
-            result = add_comment(args.id, args.body, args.database)
+            result = add_comment(args.id, args.body, args.database, idempotency_key=args.idempotency_key)
         elif args.command == "comments":
             result = list_comments(args.id, args.database)
+        elif args.command == "edit-comment":
+            result = edit_comment(args.id, args.comment_id, args.body, args.database)
+        elif args.command == "delete-comment":
+            result = delete_comment(args.id, args.comment_id, args.database)
         elif args.command == "stats":
             result = statistics(args.database)
         elif args.command == "outbox":
@@ -269,19 +342,42 @@ def main(argv: list[str] | None = None) -> int:
             result = prune_audit(args.older_than, args.database)
         elif args.command == "keys":
             result = prune_submission_keys(args.older_than, args.database)
+        elif args.command == "suppressions" and args.action == "list":
+            result = list_suppressions(args.database, args.limit, offset=args.offset)
+        elif args.command == "suppressions" and args.action == "add":
+            result = suppress_address(args.address, args.database)
+        elif args.command == "suppressions":
+            result = remove_suppression(args.database, address=args.address)
         elif args.action == "create":
             result = create_token(args.name, args.database, scopes=args.scopes, expires_in_days=args.expires_in,
                                   rate_limit=args.rate_limit)
         elif args.action == "list":
             result = list_tokens(args.database)
+        elif args.action == "rotate":
+            result = rotate_token(args.name, args.database, expires_in_days=args.expires_in,
+                                  grace_minutes=args.grace_period)
         else:
             result = revoke_token(args.name, args.database)
-    except (TicketNotFoundError, TokenNotFoundError, NotificationNotFoundError) as error:
+        # JSON stays the ticket itself, so scripts that compare it with the API do not see a new field.
+        # A keyed status change prints the revision it saved. The ticket's revision now may be a later change.
+        if not args.json and args.command in ("create", "show", "status"):
+            if args.command == "status" and args.idempotency_key:
+                revision = status_key_revision(args.idempotency_key, None, result["id"], args.database)
+            else:
+                _ticket, revision = ticket_state(result["id"], args.database)
+            result = {**result, "revision": revision}
+    except (TicketNotFoundError, CommentNotFoundError, TokenNotFoundError, NotificationNotFoundError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     except IdempotencyConflictError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 3
+    except StaleTicketError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 5
+    except SuppressionNotFoundError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
     except DeliveryError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 4

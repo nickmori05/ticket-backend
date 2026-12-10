@@ -5,6 +5,7 @@ import subprocess
 import sys
 import uuid
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -18,7 +19,8 @@ with SmtpStub() as stub:
     with contextlib.redirect_stdout(output):
         code = cli.main(["--database", "/data/tickets.db", "--json", "send-notifications"])
 print(json.dumps({"code": code, "counts": json.loads(output.getvalue()),
-                  "recipients": [recipients for _sender, recipients, _data in stub.messages]}))
+                  "recipients": [recipients for _sender, recipients, _data in stub.messages],
+                  "unsubscribe": [message["List-Unsubscribe"] for _recipients, message in stub.parsed()]}))
 """
 # Make the smoke token's saved keys two days old, as if they had been kept that long.
 AGE_TOKEN_KEYS = """
@@ -26,13 +28,18 @@ import sqlite3
 with sqlite3.connect("/data/tickets.db") as connection:
     connection.execute("UPDATE ticket_submission_keys SET created_at = datetime('now', '-2 days') "
                        "WHERE owner = 'smoke'")
+    connection.execute("UPDATE ticket_comment_keys SET created_at = datetime('now', '-2 days') "
+                       "WHERE owner = 'smoke'")
+    connection.execute("UPDATE ticket_status_keys SET created_at = datetime('now', '-2 days') "
+                       "WHERE owner = 'smoke'")
 """
 
 
 def main() -> int:
     project = f"ticket-smoke-{uuid.uuid4().hex[:12]}"
     compose = ["docker", "compose", "--project-name", project]
-    environment = {**os.environ, "TICKETS_PORT": "0"}
+    unsubscribe_secret = uuid.uuid4().hex * 2
+    environment = {**os.environ, "TICKETS_PORT": "0", "TICKETS_UNSUBSCRIBE_SECRET": unsubscribe_secret}
 
     def run(*arguments, input=None, check=True):
         result = subprocess.run(
@@ -46,15 +53,21 @@ def main() -> int:
 
     token = None
 
-    def request(base, path, method="GET", payload=None, idempotency_key=None, authorized=True, bearer=None):
+    def request(base, path, method="GET", payload=None, idempotency_key=None, authorized=True, bearer=None,
+                if_match=None, captured=None):
         body = json.dumps(payload).encode() if payload is not None else None
         headers = {"Content-Type": "application/json"} if payload is not None else {}
         if authorized:
             headers["Authorization"] = f"Bearer {bearer or token}"
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
+        if if_match is not None:
+            headers["If-Match"] = if_match
         with urlopen(Request(base + path, data=body, headers=headers, method=method), timeout=5) as response:
-            return response.status, json.load(response)
+            if captured is not None:
+                captured["ETag"] = response.headers["ETag"]
+            content = response.read()
+            return response.status, json.loads(content) if content else None
 
     def api_address():
         address = run("port", "api", "8000").strip()
@@ -109,6 +122,21 @@ def main() -> int:
         status, audit_log = request(address, f"/audit?token=smoke&ticket_id={http_id}")
         assert status == 200 and [(row["method"], row["status"]) for row in audit_log] == \
             [("PATCH", 200), ("POST", 201), ("POST", 201)], "API did not show the token's audited requests"
+        seen = {}
+        status, current = request(address, f"/tickets/{http_id}", captured=seen)
+        assert status == 200 and current["status"] == "closed" and seen.get("ETag", "").startswith('"'), \
+            f"Ticket response did not include an ETag: {seen}"
+        status, repeated = request(address, f"/tickets/{http_id}/status", "PATCH",
+                                   {"status": "closed", "note": "Again"}, if_match=seen["ETag"])
+        assert status == 200 and repeated["status"] == "closed", "Matching If-Match rejected a current revision"
+        try:
+            request(address, f"/tickets/{http_id}/status", "PATCH", {"status": "open", "note": "stale"},
+                    if_match='"0"')
+            raise AssertionError("API applied a status change with a stale If-Match")
+        except HTTPError as error:
+            assert error.code == 412 and error.headers["ETag"] == seen["ETag"], \
+                f"Expected 412 with the current ETag, got {error.code} {error.headers.get('ETag')}"
+        assert command("show", http_id)["status"] == "closed", "Stale If-Match changed the ticket"
         limited = command("token", "create", "smoke-limited", "--scope", "tickets:read", "--rate-limit", "2")["token"]
         for _ in range(2):
             assert request(address, "/stats", bearer=limited)[0] == 200, "Token was refused within its rate limit"
@@ -147,6 +175,37 @@ def main() -> int:
         status, comment = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "From HTTP"})
         assert status == 201 and comment["author"] == "smoke"
         assert command("comments", http_id)[0]["author"] == "smoke", "CLI did not see the comment author"
+        comment_url = f"/tickets/{http_id}/comments/{comment['id']}"
+        status, edited = request(api_address(), comment_url, "PATCH", {"body": "From HTTP, edited"})
+        assert status == 200 and edited["edited_by"] == "smoke" and edited["edited_at"], "API did not edit a comment"
+        assert command("comments", http_id) == [edited], "CLI did not see the comment edit"
+        local_comment = command("comment", http_id, "From the terminal")
+        # The reader lacks tickets:write, and the API's token did not write the terminal's comment.
+        for method, url, body in (("PATCH", comment_url, {"body": "Not mine"}),
+                                  ("DELETE", f"/tickets/{http_id}/comments/{local_comment['id']}", None)):
+            try:
+                request(api_address(), url, method, body, bearer=reader["token"] if method == "PATCH" else None)
+                raise AssertionError(f"API allowed {method} on a comment the token may not change")
+            except HTTPError as error:
+                assert error.code == 403, f"Expected 403 changing another author's comment, got {error.code}"
+        assert request(api_address(), comment_url, "DELETE") == (204, None), "API did not delete its own comment"
+        assert command("comments", http_id) == [local_comment], "CLI still listed a deleted comment"
+        command("delete-comment", http_id, str(local_comment["id"]))
+        assert command("comments", http_id) == [], "CLI did not delete a comment"
+        comment_key = "comment-" + key
+        status, noted = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
+                                comment_key)
+        assert status == 201 and noted["author"] == "smoke"
+        status, repeated_note = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
+                                        comment_key)
+        assert status == 201 and repeated_note == noted, "Comment retry did not return the original"
+        try:
+            request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Different note"}, comment_key)
+            raise AssertionError("API added a comment when its idempotency key was reused for a different body")
+        except HTTPError as error:
+            assert error.code == 409, f"Expected 409 for a conflicting comment key, got {error.code}"
+        bodies = [row["body"] for row in command("comments", http_id)]
+        assert bodies == ["Keyed note"], f"Conflicting comment key wrote a comment: {bodies}"
         status, restored = request(api_address(), f"/tickets/{http_id}")
         assert status == 200 and restored["status"] == "closed"
         status, replayed = request(api_address(), "/tickets", "POST", payload, key)
@@ -165,7 +224,8 @@ def main() -> int:
         delivered = json.loads(run("run", "--rm", "-T", *smtp, "--entrypoint", "python", "tickets", "-",
                                    input=driver).strip().splitlines()[-1])
         assert delivered == {"code": 0, "counts": {"sent": 2, "retrying": 0, "failed": 0},
-                             "recipients": [[payload["email"]]] * 2}, f"SMTP delivery failed: {delivered}"
+                             "recipients": [[payload["email"]]] * 2, "unsubscribe": [None] * 2}, \
+            f"SMTP delivery failed: {delivered}"
         assert {row["status"] for row in command("outbox")} == {"sent"}, "CLI did not see sent notifications"
         assert command("retry-notifications") == [], "Nothing should need retrying"
         status, outbox = request(api_address(), f"/notifications?ticket_id={http_id}")
@@ -177,26 +237,133 @@ def main() -> int:
             raise AssertionError("API showed the outbox to a token without notifications:read")
         except HTTPError as error:
             assert error.code == 403, f"Expected 403 for the outbox without its scope, got {error.code}"
+        # A suppression added over HTTP stops the image's sender, and the CLI lifts it so a retry is delivered.
+        status, suppressed = request(api_address(), "/suppressions", "POST", {"address": payload["email"]})
+        assert status == 201 and suppressed["reason"] == "manual", "API did not suppress the address"
+        assert [row["address"] for row in command("suppressions", "list")] == [payload["email"]], \
+            "CLI did not see the API's suppression"
+        try:
+            request(api_address(), "/suppressions", bearer=reader["token"])
+            raise AssertionError("API showed suppressions to a token without notifications:read")
+        except HTTPError as error:
+            assert error.code == 403, f"Expected 403 for suppressions without their scope, got {error.code}"
+        request(api_address(), f"/tickets/{http_id}/status", "PATCH", {"status": "in_progress"})
+        skipped = json.loads(run("run", "--rm", "-T", *smtp, "--entrypoint", "python", "tickets", "-",
+                                 input=driver).strip().splitlines()[-1])
+        assert skipped == {"code": 0, "counts": {"sent": 0, "retrying": 0, "failed": 1}, "recipients": [],
+                           "unsubscribe": []}, \
+            f"Sender did not skip the suppressed address: {skipped}"
+        assert command("suppressions", "remove", payload["email"])["id"] == suppressed["id"]
+        assert request(api_address(), "/suppressions") == (200, []), "API still listed the removed suppression"
+        status, requeued = request(api_address(), "/notifications/retry", "POST", {})
+        assert status == 200 and [row["status"] for row in requeued] == ["pending"], "Retry skipped the address"
+        resent = json.loads(run("run", "--rm", "-T", *smtp, "--entrypoint", "python", "tickets", "-",
+                                input=driver).strip().splitlines()[-1])
+        assert resent["counts"]["sent"] == 1, f"Notification was not sent after the suppression was removed: {resent}"
+        # With the API's secret, the image's sender links each message to an unsubscribe page that needs no token.
+        request(api_address(), f"/tickets/{http_id}/status", "PATCH", {"status": "closed"})
+        linked = json.loads(run("run", "--rm", "-T", *smtp, "-e", "TICKETS_UNSUBSCRIBE_URL=http://localhost:8000",
+                                "-e", f"TICKETS_UNSUBSCRIBE_SECRET={unsubscribe_secret}", "--entrypoint", "python",
+                                "tickets", "-", input=driver).strip().splitlines()[-1])
+        [link] = linked["unsubscribe"]
+        assert linked["counts"]["sent"] == 1 and link.startswith("<http://localhost:8000/unsubscribe/"), \
+            f"Sender did not add an unsubscribe link: {linked}"
+        page = api_address() + urlsplit(link.strip("<>")).path
+        with urlopen(page, timeout=5) as response:
+            assert response.status == 200 and b'method="post"' in response.read(), "Unsubscribe page did not load"
+        assert command("suppressions", "list") == [], "Opening the unsubscribe page unsubscribed the requester"
+        with urlopen(Request(page, data=b"List-Unsubscribe=One-Click", method="POST"), timeout=5) as response:
+            assert response.status == 200, "One-click unsubscribe failed"
+        assert [(row["address"], row["reason"]) for row in command("suppressions", "list")] == \
+            [(payload["email"], "unsubscribed")], "CLI did not see the requester's unsubscribe"
+        try:
+            urlopen(Request(page[:-1] + ("A" if page[-1] != "A" else "B"), data=b"", method="POST"), timeout=5)
+            raise AssertionError("API accepted a forged unsubscribe link")
+        except HTTPError as error:
+            assert error.code == 404, f"Expected 404 for a forged unsubscribe link, got {error.code}"
         # The terminal has its own keys, so the token's key with other content is a new ticket, not a conflict.
         local = command("create", "--title", "CLI ticket", "--message", "Same key as the token",
                         "--idempotency-key", key)
         assert local["id"] not in (created["id"], submitted["id"]), "CLI shared an API token's idempotency key"
         status, replayed = request(api_address(), "/tickets", "POST", payload, key)
         assert status == 201 and replayed == submitted, "CLI key changed the token's replay"
+        local_comment = command("comment", http_id, "Same key as the token", "--idempotency-key", comment_key)
+        assert local_comment["id"] != noted["id"], "CLI shared an API token's comment key"
+        status, replayed_note = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
+                                        comment_key)
+        assert status == 201 and replayed_note == noted, "CLI comment key changed the token's replay"
+        status_key = "status-" + key
+        seen = {}
+        status, before_move = request(api_address(), f"/tickets/{http_id}", captured=seen)
+        assert status == 200 and before_move["status"] == "closed"
+        move = {"status": "in_progress", "note": "Working"}
+        moved_tag = {}
+        status, moved = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                if_match=seen["ETag"], captured=moved_tag)
+        assert status == 200 and moved["status"] == "in_progress" and moved_tag.get("ETag", "").startswith('"')
+        repeated_tag = {}
+        status, repeated_move = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                        if_match=seen["ETag"], captured=repeated_tag)
+        assert status == 200 and repeated_move == moved and repeated_tag["ETag"] == moved_tag["ETag"], \
+            "Status retry did not return the original response"
+        try:
+            request(api_address(), f"/tickets/{http_id}/status", "PATCH",
+                    {"status": "in_progress", "note": "Different"}, status_key, if_match=seen["ETag"])
+            raise AssertionError("API applied a status change when its idempotency key was reused")
+        except HTTPError as error:
+            assert error.code == 409, f"Expected 409 for a conflicting status key, got {error.code}"
+        assert len(command("history", http_id)) == 3, "Conflicting status key wrote history"
+        local_status = command("status", http_id, "closed", "--note", "From the CLI", "--idempotency-key", status_key)
+        assert local_status["status"] == "closed", "CLI did not apply its own status key"
+        replay_tag = {}
+        status, replayed_move = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                        if_match=seen["ETag"], captured=replay_tag)
+        assert status == 200 and replayed_move == moved and replay_tag["ETag"] == moved_tag["ETag"], \
+            "Status retry followed a later change"
+        assert command("show", http_id)["status"] == "closed", "Status retry changed the current ticket"
+        # Rotation keeps the token's name, so its keys still replay; the grace period keeps the old secret working.
+        rotated = command("token", "rotate", "smoke", "--grace-period", "5")
+        assert rotated["name"] == "smoke" and rotated["previous_valid_until"], "CLI did not rotate with a grace period"
+        for secret in (token, rotated["token"]):
+            assert request(api_address(), "/stats", bearer=secret)[0] == 200, "A secret was refused during the grace"
+        status, replayed = request(api_address(), "/tickets", "POST", payload, key, bearer=rotated["token"])
+        assert status == 201 and replayed == submitted, "Rotated token lost its idempotency keys"
+        previous, token = token, command("token", "rotate", "smoke")["token"]
+        for secret in (previous, rotated["token"]):
+            try:
+                request(api_address(), "/stats", bearer=secret)
+                raise AssertionError("API accepted a secret retired by rotation")
+            except HTTPError as error:
+                assert error.code == 401, f"Expected 401 for a retired secret, got {error.code}"
+        assert request(api_address(), "/stats")[0] == 200, "API refused the rotated token"
         assert command("keys", "prune", "--older-than", "1") == {"deleted": 0}, "Pruning deleted fresh keys"
         run("run", "--rm", "-T", "--entrypoint", "python", "tickets", "-c", AGE_TOKEN_KEYS)
-        assert command("keys", "prune", "--older-than", "1") == {"deleted": 1}, "CLI did not prune the old key"
+        assert command("keys", "prune", "--older-than", "1") == {"deleted": 3}, "CLI did not prune the old keys"
         status, renewed = request(api_address(), "/tickets", "POST", payload, key)
         assert status == 201 and renewed["id"] != submitted["id"], "API replayed a pruned idempotency key"
+        status, renewed_note = request(api_address(), f"/tickets/{http_id}/comments", "POST", {"body": "Keyed note"},
+                                       comment_key)
+        assert status == 201 and renewed_note["id"] != noted["id"], "API replayed a pruned comment key"
+        history_before = len(command("history", http_id))
+        current = {}
+        status, _closed = request(api_address(), f"/tickets/{http_id}", captured=current)
+        assert status == 200 and _closed["status"] == "closed"
+        # The saved key required the older ETag. Reusing the key with the current one applies only after pruning;
+        # otherwise it conflicts and leaves the ticket closed.
+        status, renewed_move = request(api_address(), f"/tickets/{http_id}/status", "PATCH", move, status_key,
+                                       if_match=current["ETag"])
+        assert status == 200 and renewed_move["status"] == "in_progress", "Pruned status key was not applied"
+        assert len(command("history", http_id)) == history_before + 1, "API replayed a pruned status key"
         command("token", "revoke", "smoke")
         try:
             request(api_address(), "/stats")
             raise AssertionError("API accepted a revoked token")
         except HTTPError as error:
             assert error.code == 401, f"Expected 401 for a revoked token, got {error.code}"
-        print("Docker CLI/API sharing, API tokens with scopes, status attribution, the audit log, rate limits, "
-              "notification outbox, its API, and SMTP delivery, persistent per-token retries and key pruning, "
-              "container recreation, and non-root execution passed.")
+        print("Docker CLI/API sharing, API tokens with scopes and rotation, status attribution, conditional status "
+              "updates, comment edits, the audit log, rate limits, "
+              "notification outbox, its API, and SMTP delivery, persistent per-token retries, comment retries, "
+              "status retries, and key pruning, container recreation, and non-root execution passed.")
         return 0
     except subprocess.CalledProcessError as error:
         print(error.stderr, file=sys.stderr)
