@@ -44,10 +44,43 @@ CREATE TABLE IF NOT EXISTS ticket_comments (
     ticket_id INTEGER NOT NULL REFERENCES tickets(id),
     body TEXT NOT NULL,
     author TEXT,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    -- Set by the last edit. edited_by and deleted_by are token names, or NULL for changes from the terminal.
+    edited_at TIMESTAMP,
+    edited_by TEXT,
+    -- A deleted comment keeps its row with an empty body, so its ID is never reused, and is left out of listings.
+    deleted_at TIMESTAMP,
+    deleted_by TEXT
 );
 
 CREATE INDEX IF NOT EXISTS ticket_comments_ticket_id ON ticket_comments(ticket_id, id);
+
+-- One saved comment response per caller, ticket, and key. A retry returns it instead of inserting again.
+CREATE TABLE IF NOT EXISTS ticket_comment_keys (
+    -- The token name, or '' for comments without an author, such as those from the terminal.
+    owner TEXT NOT NULL,
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+    idempotency_key TEXT NOT NULL,
+    comment_id INTEGER NOT NULL REFERENCES ticket_comments(id),
+    response_json TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (owner, ticket_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS ticket_comment_keys_created_at ON ticket_comment_keys(created_at);
+
+-- One saved status response per caller, ticket, and key. A retry returns it instead of applying the change again.
+CREATE TABLE IF NOT EXISTS ticket_status_keys (
+    -- The token name, or '' for changes without an author, such as those from the terminal.
+    owner TEXT NOT NULL,
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id),
+    idempotency_key TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (owner, ticket_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS ticket_status_keys_created_at ON ticket_status_keys(created_at);
 
 -- Labels are lowercase; see labels.py. Tickets are never deleted, so labels are only removed one at a time.
 CREATE TABLE IF NOT EXISTS ticket_labels (
@@ -69,7 +102,12 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     rate_limit INTEGER,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at TIMESTAMP,
-    revoked_at TIMESTAMP
+    revoked_at TIMESTAMP,
+    -- When the secret was last replaced by `token rotate`; NULL if it never was.
+    rotated_at TIMESTAMP,
+    -- The secret replaced by the last rotation, accepted until previous_expires_at. NULL without a grace period.
+    previous_token_hash TEXT,
+    previous_expires_at TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS ticket_notifications (
@@ -104,5 +142,18 @@ CREATE TABLE IF NOT EXISTS api_audit_log (
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE INDEX IF NOT EXISTS api_audit_log_created_at ON api_audit_log(created_at);
 CREATE INDEX IF NOT EXISTS api_audit_log_token ON api_audit_log(token, id);
 CREATE INDEX IF NOT EXISTS api_audit_log_ticket_id ON api_audit_log(ticket_id, id);
+
+-- Addresses no notification is sent to. reason is 'refused' after a permanent SMTP refusal, whose reply is kept in
+-- detail, 'unsubscribed' from a link in a notification, or 'manual'. notification_id has no foreign key because
+-- notifications can be pruned.
+CREATE TABLE IF NOT EXISTS notification_suppressions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    address TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    reason TEXT NOT NULL,
+    detail TEXT,
+    notification_id INTEGER,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
