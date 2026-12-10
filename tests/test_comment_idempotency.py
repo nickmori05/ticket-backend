@@ -8,8 +8,8 @@ import unittest
 
 from ticket_backend.database import connect, initialize
 from ticket_backend.tickets import (
-    IdempotencyConflictError, TicketNotFoundError, add_comment, create_ticket, get_ticket, list_comments, set_status,
-    ticket_history, ticket_revision,
+    IdempotencyConflictError, TicketNotFoundError, add_comment, create_ticket, delete_comment, edit_comment,
+    get_ticket, list_comments, set_status, ticket_history, ticket_revision,
 )
 
 
@@ -35,6 +35,23 @@ class CommentIdempotencyTests(unittest.TestCase):
         self.assertEqual(self.comment(), first)
         self.assertEqual(self.counts(), (1, 1, 1))
         self.assertEqual(list_comments(self.ticket["id"], self.database), [first])
+
+    def saved_bodies(self):
+        with closing(connect(self.database)) as connection:
+            return [row[0] for row in connection.execute(
+                "SELECT json_extract(response_json, '$.body') FROM ticket_comment_keys ORDER BY comment_id")]
+
+    def test_edits_and_deletions_do_not_leave_old_text_in_saved_retries(self):
+        edited = self.comment(key="edit-me", body="Password is hunter2")
+        deleted = self.comment(key="delete-me", body="Call me at 555-0100")
+        edit_comment(self.ticket["id"], edited["id"], "Asked for logs", self.database)
+        delete_comment(self.ticket["id"], deleted["id"], self.database)
+        self.assertEqual(self.saved_bodies(), ["Asked for logs", ""])
+        self.assertEqual(self.comment(key="edit-me", body="Asked for logs")["id"], edited["id"])
+        with self.assertRaises(IdempotencyConflictError):
+            self.comment(key="edit-me", body="Password is hunter2")
+        with self.assertRaises(IdempotencyConflictError):
+            self.comment(key="delete-me", body="Call me at 555-0100")
 
     def test_replay_is_unchanged_when_the_ticket_status_changes(self):
         first = self.comment()
