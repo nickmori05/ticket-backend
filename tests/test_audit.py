@@ -38,7 +38,7 @@ class AuditStorageTests(unittest.TestCase):
         first = rows[-1]
         self.assertEqual({key: first[key] for key in first if key != "created_at"},
                          {"id": 1, "token": "alice", "method": "POST", "path": "/tickets", "route": "/tickets",
-                          "ticket_id": 1, "status": 201, "client": "10.0.0.5"})
+                          "ticket_id": 1, "status": 201, "client": "10.0.0.5", "previous_secret": False})
         self.assertRegex(first["created_at"], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
 
     def test_listing_filters_by_token_and_ticket_and_pages(self):

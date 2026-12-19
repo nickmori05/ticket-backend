@@ -54,7 +54,7 @@ class TokenRotationTests(unittest.TestCase):
         self.assertNotEqual(rotated["token"], created["token"])
         self.assertIsNone(authenticate(created["token"], self.database))
         self.assertEqual(token_access(rotated["token"], self.database),
-                         {"name": "form", "scopes": ["tickets:write"], "rate_limit": 10})
+                         {"name": "form", "scopes": ["tickets:write"], "rate_limit": 10, "previous_secret": False})
         for field in ("id", "name", "scopes", "rate_limit", "created_at", "expires_at", "revoked_at", "state"):
             with self.subTest(field=field):
                 self.assertEqual(rotated[field], created[field])
@@ -135,7 +135,7 @@ class TokenRotationTests(unittest.TestCase):
         rotated = rotate_token("old", legacy)
         self.assertIsNone(token_access(token, legacy))
         self.assertEqual(token_access(rotated["token"], legacy),
-                         {"name": "old", "scopes": list(LEGACY_SCOPES), "rate_limit": None})
+                         {"name": "old", "scopes": list(LEGACY_SCOPES), "rate_limit": None, "previous_secret": False})
 
 
 class RotationGracePeriodTests(unittest.TestCase):
@@ -149,9 +149,10 @@ class RotationGracePeriodTests(unittest.TestCase):
         rotated = rotate_token("form", self.database, grace_minutes=60)
         self.assertLess(abs(utc(rotated["previous_valid_until"]) - datetime.now(timezone.utc) - timedelta(hours=1)),
                         timedelta(minutes=1))
-        for secret in (old, rotated["token"]):
-            self.assertEqual(token_access(secret, self.database),
-                             {"name": "form", "scopes": ["tickets:write"], "rate_limit": None})
+        self.assertEqual(token_access(old, self.database),
+                         {"name": "form", "scopes": ["tickets:write"], "rate_limit": None, "previous_secret": True})
+        self.assertEqual(token_access(rotated["token"], self.database),
+                         {"name": "form", "scopes": ["tickets:write"], "rate_limit": None, "previous_secret": False})
         end_grace(self.database, "form")
         self.assertIsNone(authenticate(old, self.database))
         self.assertEqual(authenticate(rotated["token"], self.database), "form")

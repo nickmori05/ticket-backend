@@ -23,14 +23,24 @@ def record_request(
     *,
     ticket_id: int | None = None,
     client: str | None = None,
+    previous_secret: bool = False,
 ) -> None:
     """Save one request. Paths are stored without their query string, which can hold search text."""
     with closing(connect(database)) as connection, connection:
         connection.execute(
-            """INSERT INTO api_audit_log (token, method, path, route, ticket_id, status, client)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (token, method, path[:500], route, ticket_id, status, client[:100] if client else None),
+            """INSERT INTO api_audit_log (token, method, path, route, ticket_id, status, client, previous_secret)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (token, method, path[:500], route, ticket_id, status, client[:100] if client else None,
+             1 if previous_secret else 0),
         )
+
+
+def _audit_row(row) -> dict:
+    """Return one recorded request, with previous_secret as true, false, or null for rows from before it was stored."""
+    recorded = dict(row)
+    if recorded.get("previous_secret") is not None:
+        recorded["previous_secret"] = bool(recorded["previous_secret"])
+    return recorded
 
 
 def list_audit(
@@ -60,7 +70,7 @@ def list_audit(
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     with closing(connect(database)) as connection:
         return [
-            dict(row) for row in connection.execute(
+            _audit_row(row) for row in connection.execute(
                 "SELECT * FROM api_audit_log" + where + " ORDER BY id DESC LIMIT ? OFFSET ?",
                 (*parameters, limit, offset),
             )

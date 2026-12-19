@@ -144,7 +144,7 @@ class TokenRateLimitTests(unittest.TestCase):
                 VALUES ('old', '{hashlib.sha256(token.encode()).hexdigest()}', 'tickets:read');
             """)
         self.assertEqual(token_access(token, self.database),
-                         {"name": "old", "scopes": ["tickets:read"], "rate_limit": None})
+                         {"name": "old", "scopes": ["tickets:read"], "rate_limit": None, "previous_secret": False})
         self.assertEqual(create_token("new", self.database, rate_limit=5)["rate_limit"], 5)
 
     def test_cli_sets_and_shows_limits(self):

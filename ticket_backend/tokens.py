@@ -177,22 +177,23 @@ def rotate_token(
 
 
 def token_access(token: str | None, database: Path = DEFAULT_DATABASE) -> dict | None:
-    """Return the name, scopes, and rate limit of an active token, or None when it is missing, unknown, revoked, or
-    expired. A rotated token's previous secret is accepted until its grace period ends. A rate limit of None means
-    the server's default."""
+    """Return the name, scopes, rate limit, and whether the previous secret was used, of an active token, or None
+    when it is missing, unknown, revoked, or expired. A rotated token's previous secret is accepted until its grace
+    period ends. A rate limit of None means the server's default."""
     if not isinstance(token, str) or not 1 <= len(token) <= 200:
         return None
     digest = _token_hash(token)
     with closing(connect(database)) as connection:
         row = connection.execute(
-            """SELECT name, scopes, rate_limit FROM api_tokens
+            """SELECT name, scopes, rate_limit, token_hash = ? AS matched_current FROM api_tokens
                WHERE (token_hash = ? OR (previous_token_hash = ? AND previous_expires_at > CURRENT_TIMESTAMP))
                AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)""",
-            (digest, digest),
+            (digest, digest, digest),
         ).fetchone()
     if row is None:
         return None
-    return {"name": row["name"], "scopes": _stored_scopes(row["scopes"]), "rate_limit": row["rate_limit"]}
+    return {"name": row["name"], "scopes": _stored_scopes(row["scopes"]), "rate_limit": row["rate_limit"],
+            "previous_secret": not row["matched_current"]}
 
 
 def authenticate(token: str | None, database: Path = DEFAULT_DATABASE) -> str | None:

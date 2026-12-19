@@ -189,6 +189,9 @@ class AuditOutput(BaseModel):
     ticket_id: Annotated[int | None, Field(description="The ticket named in the path, or created by the request.")]
     status: Annotated[int, Field(description="HTTP status code of the response.")]
     client: Annotated[str | None, Field(description="Address of the client, or of the proxy in front of it.")]
+    previous_secret: Annotated[bool | None, Field(
+        description="True when the request used the token's previous secret during a rotation grace period, false "
+                    "for the current secret, or null for rows recorded before this was stored.")]
     created_at: str
 
 
@@ -298,6 +301,7 @@ def create_app(
                                 detail=f"This token is limited to {limit} requests per minute; "
                                        f"retry in {decision.retry_after} seconds.")
         request.state.audit_token = access["name"]
+        request.state.audit_previous_secret = access["previous_secret"]
         return access
 
     def requires(scope: str):
