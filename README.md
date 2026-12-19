@@ -82,7 +82,7 @@ Run `python3 tickets.py COMMAND --help` for every option.
 | `token create NAME [--scope S ...] [--expires-in DAYS] [--rate-limit N]` | Create an API token, shown once |
 | `token list` / `token revoke NAME` | List tokens with their scopes and state / revoke one |
 | `token rotate NAME [--grace-period MINUTES] [--expires-in DAYS]` | Replace a token's secret, keeping its name, scopes, and history |
-| `audit list [--token NAME] [--ticket ID] [--status CODE] [--since TIME] [--until TIME] [--limit N] [--offset N]` | List recorded API requests, newest first |
+| `audit list [--token NAME] [--ticket ID] [--status CODE] [--since TIME] [--until TIME] [--secret current\|previous] [--limit N] [--offset N]` | List recorded API requests, newest first |
 | `audit summary [--since TIME] [--until TIME]` | Count each token's requests by outcome, least recently used first |
 | `audit prune --older-than DAYS` | Delete recorded API requests older than 1 to 3650 days |
 | `keys prune --older-than DAYS` | Delete idempotency keys saved more than 1 to 3650 days ago |
@@ -188,7 +188,7 @@ docs requires `Authorization: Bearer TOKEN`.
 | `DELETE /suppressions/{id}` | `notifications:write` | Remove a suppression and return it |
 | `GET /unsubscribe/{token}` | none; the link is signed | HTML page asking the requester to confirm |
 | `POST /unsubscribe/{token}` | none; the link is signed | Suppress the requester's address (RFC 8058 one-click) |
-| `GET /audit` | `audit:read` | Recorded API requests, newest first, with optional `token`, `ticket_id`, `status`, `since`, `until`, `limit`, and `offset` |
+| `GET /audit` | `audit:read` | Recorded API requests, newest first, with optional `token`, `ticket_id`, `status`, `since`, `until`, `secret`, `limit`, and `offset` |
 | `GET /audit/summary` | `audit:read` | Each token's request counts by outcome and its first and last request, with optional `since` and `until` |
 
 ```sh
@@ -321,11 +321,13 @@ python3 tickets.py token rotate contractor --expires-in 90
 ```
 
 During a grace period both secrets authenticate as the same token, with the same
-scopes, one shared rate limit, and one name in the audit log. Only the secret replaced
-by the latest rotation is kept, so rotating again retires any older one at once;
-rotating with no grace period is how to end one early. Revoking or expiring the token
-refuses both secrets, and renewing an expired token never brings back its old secret.
-`token list` shows until when a previous secret is still accepted.
+scopes, one shared rate limit, and one name in the audit log. The log records whether
+each request used the current secret or the previous one, so `audit list --secret previous`
+(`secret=previous` over HTTP) shows which clients still need the new secret. Only the
+secret replaced by the latest rotation is kept, so rotating again retires any older one
+at once; rotating with no grace period is how to end one early. Revoking or expiring
+the token refuses both secrets, and renewing an expired token never brings back its old
+secret. `token list` shows until when a previous secret is still accepted.
 
 `--expires-in DAYS` sets a new expiry counted from now; without it the expiry is
 unchanged, so rotating never extends a token's life by accident. An expired token can
@@ -406,12 +408,14 @@ Responses include `edited_at` and `edited_by`, `null` until a comment is edited 
 ## Audit log
 
 Every request made with a valid token is recorded once its response is decided: the
-token's name, the method, the path without its query string, the matched route (such
-as `/tickets/{ticket_id}`), the ticket it named or created, the status code, the
-client address, and the time in UTC. Refused and failed requests are recorded too, so
-a 403 shows a token trying a route it lacks the scope for, and a 404 shows it probing
-for tickets. Requests without a valid token or over the token's rate limit, `/health`,
-and the docs are not recorded.
+token's name, whether that request used the current secret or the previous one from a
+[rotation](#rotating-tokens) grace period, the method, the path without its query
+string, the matched route (such as `/tickets/{ticket_id}`), the ticket it named or
+created, the status code, the client address, and the time in UTC. Refused and failed
+requests are recorded too, so a 403 shows a token trying a route it lacks the scope
+for, and a 404 shows it probing for tickets. Requests without a valid token or over
+the token's rate limit, `/health`, and the docs are not recorded. Rows written before
+this distinction was stored leave the secret unknown.
 
 ```sh
 python3 tickets.py audit list --token web-form
@@ -420,25 +424,29 @@ curl -H "Authorization: Bearer $TICKETS_TOKEN" 'http://127.0.0.1:8000/audit?toke
 ```
 
 Filters narrow the list and combine with each other. `--status` (`status` over HTTP)
-takes one code, such as `403`, or a class, such as `4xx`. `--since` and `--until` take
-a date (`2026-10-31`) or a time (`2026-10-31T14:00`, with optional seconds and a `Z`
-or `+02:00` offset); a time without an offset is UTC, like every stored time. `since`
-is inclusive and `until` is not, so consecutive windows never count a request twice.
-Over HTTP, write `+` in an offset as `%2B`, or use `Z`.
+takes one code, such as `403`, or a class, such as `4xx`. `--secret` (`secret` over
+HTTP) is `current` or `previous`, and matches only rows that recorded which secret was
+used. `--since` and `--until` take a date (`2026-10-31`) or a time (`2026-10-31T14:00`,
+with optional seconds and a `Z` or `+02:00` offset); a time without an offset is UTC,
+like every stored time. `since` is inclusive and `until` is not, so consecutive
+windows never count a request twice. Over HTTP, write `+` in an offset as `%2B`, or
+use `Z`.
 
 ```sh
 python3 tickets.py audit list --status 403 --since 2026-10-01
+python3 tickets.py audit list --token web-form --secret previous
 python3 tickets.py audit list --token web-form --status 5xx --since 2026-10-31T09:00 --until 2026-10-31T10:00
 curl -H "Authorization: Bearer $TICKETS_TOKEN" 'http://127.0.0.1:8000/audit?status=4xx&since=2026-10-31T00:00:00Z'
+curl -H "Authorization: Bearer $TICKETS_TOKEN" 'http://127.0.0.1:8000/audit?secret=previous'
 ```
 
 `audit summary` (`GET /audit/summary`) gives one row per token: its requests in the
 window, how many succeeded (below 400), got a 4xx (with 403s, a missing scope, also
-counted separately as `forbidden`) or a 5xx, and its first and last request. Every
-token that is neither revoked nor expired is listed, with zero requests if it made
-none, and the least recently used come first, so tokens nobody uses any more are at
-the top, ready to revoke. Revoked and expired tokens appear only if they made requests
-in the window.
+counted separately as `forbidden`) or a 5xx, how many used the previous secret, and
+its first and last request. Every token that is neither revoked nor expired is listed,
+with zero requests if it made none, and the least recently used come first, so tokens
+nobody uses any more are at the top, ready to revoke. Revoked and expired tokens
+appear only if they made requests in the window.
 
 ```text
 $ python3 tickets.py audit summary --since 2026-10-01
@@ -748,14 +756,14 @@ Emails are removed from responses in the API layer, so the CLI, notifications, a
 idempotent replays still see the stored address. Tokens are created and revoked only
 from the terminal, because anyone who can run the CLI can already open the database.
 
-**Audit log.** The token check stores the token's name on the request, and a
-middleware writes one row after the response is decided, in its own transaction, so
-it records the real status code without checking the token again. A route that
-creates a ticket also stores the new ID. Because the row is written after the
-request's own transaction commits, a storage failure while recording is logged and
-the response is still returned: the change has already happened, and failing the
-request would invite a retry. An index on the request time keeps time-window filters
-and `audit prune` from reading the whole log.
+**Audit log.** The token check stores the token's name and whether the previous
+secret authenticated the request, and a middleware writes one row after the response
+is decided, in its own transaction, so it records the real status code without
+checking the token again. A route that creates a ticket also stores the new ID.
+Because the row is written after the request's own transaction commits, a storage
+failure while recording is logged and the response is still returned: the change has
+already happened, and failing the request would invite a retry. An index on the
+request time keeps time-window filters and `audit prune` from reading the whole log.
 
 **Rate limits.** Each token has a bucket in memory holding up to its limit, refilled
 at that many requests per minute, behind one lock so concurrent requests cannot
@@ -796,13 +804,16 @@ The unit tests use temporary databases and cover validation, persistence, schema
 upgrades from older databases, transaction rollback, concurrent writers, conditional
 status changes, idempotent retries of submissions, status changes, and comments, their
 per-token keys, and pruning them, token authentication, scopes, expiry, rotation, and rate
-limits, comment edits and deletions, the audit log, the CLI and HTTP interfaces, and notification delivery. SMTP tests talk to a small SMTP server
-on 127.0.0.1 inside the test process (`tests/smtp_stub.py`) and never contact a real mail server. The Docker smoke test
+limits, comment edits and deletions, the audit log, including which secret authenticated
+each request, the CLI and HTTP interfaces, and notification delivery. SMTP tests talk
+to a small SMTP server on 127.0.0.1 inside the test process (`tests/smtp_stub.py`) and
+never contact a real mail server. The Docker smoke test
 builds the image and checks that the API and CLI containers share data, that a
 read-only token cannot write, see emails, or read the outbox or audit log, that the
 CLI sees requests the API recorded in the audit log, that a token over its rate limit
 gets 429 and is not audited, that a rotated token keeps its idempotency keys and
-accepts its previous secret only during the grace period, that a token can edit
+accepts its previous secret only during the grace period and records those requests
+as using the previous secret, that a token can edit
 and delete its own comments but not the terminal's, with the CLI seeing both changes,
 that the API sees
 notifications the CLI sent, that tickets, tokens, and idempotency
@@ -829,9 +840,6 @@ test.
 - Scopes are coarse (read, write, and emails across all tickets), and neither scopes
   nor rate limits can be changed after a token is created. Tokens travel in plain text
   over HTTP, so keep the API on loopback or behind HTTPS.
-- Requests made with a previous secret during a rotation's grace period are not told
-  apart from requests with the new one, so the audit log cannot show which clients
-  still need updating.
 - Rate limits are per process and reset on restart, so they do not hold across several
   API processes or hosts. Requests without a valid token are not limited; put a proxy
   that limits by address in front of the API if it is exposed.
