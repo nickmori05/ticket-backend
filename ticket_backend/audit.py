@@ -53,9 +53,11 @@ def list_audit(
     status: int | str | None = None,
     since: str | None = None,
     until: str | None = None,
+    secret: str | None = None,
 ) -> list[dict]:
     """Return recorded requests newest first, optionally narrowed to one token, one ticket, one status code or class
-    of codes (such as 403 or "4xx"), and a time window from since (inclusive) to until (exclusive)."""
+    of codes (such as 403 or "4xx"), a time window from since (inclusive) to until (exclusive), and whether the
+    current or previous secret was used. Rows recorded before the secret was stored match neither secret."""
     require_page(limit, offset)
     clauses, parameters = _window(since, until)
     if token is not None:
@@ -67,6 +69,9 @@ def list_audit(
     if status is not None:
         clauses.append("status BETWEEN ? AND ?")
         parameters.extend(_status_range(status))
+    if secret is not None:
+        clauses.append("previous_secret = ?")
+        parameters.append(_secret_flag(secret))
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     with closing(connect(database)) as connection:
         return [
@@ -84,6 +89,7 @@ def summarize_audit(
 
     Every token that is neither revoked nor expired is included, with zero requests if it made none in the window, so
     tokens nobody uses any more stand out. Revoked and expired tokens appear only if they made requests in the window.
+    previous_secret counts requests that used the token's previous secret during a rotation grace period.
     """
     clauses, parameters = _window(since, until)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
@@ -96,6 +102,7 @@ def summarize_audit(
                               SUM(status BETWEEN 400 AND 499) AS client_errors,
                               SUM(status = 403) AS forbidden,
                               SUM(status >= 500) AS server_errors,
+                              SUM(previous_secret = 1) AS previous_secret,
                               MIN(created_at) AS first_request_at,
                               MAX(created_at) AS last_request_at
                        FROM api_audit_log""" + where + """ GROUP BY token
@@ -106,7 +113,8 @@ def summarize_audit(
                    )
                    SELECT names.token, COALESCE(requests, 0) AS requests, COALESCE(succeeded, 0) AS succeeded,
                           COALESCE(client_errors, 0) AS client_errors, COALESCE(forbidden, 0) AS forbidden,
-                          COALESCE(server_errors, 0) AS server_errors, first_request_at, last_request_at
+                          COALESCE(server_errors, 0) AS server_errors,
+                          COALESCE(previous_secret, 0) AS previous_secret, first_request_at, last_request_at
                    FROM names LEFT JOIN requests USING (token)
                    ORDER BY last_request_at IS NOT NULL, last_request_at, names.token""",
                 parameters,
@@ -127,6 +135,15 @@ def _window(since: str | None, until: str | None) -> tuple[list[str], list]:
         clauses.append("created_at < ?")
         parameters.append(until)
     return clauses, parameters
+
+
+def _secret_flag(secret: str) -> int:
+    """Turn current or previous into the stored previous_secret value."""
+    if secret == "current":
+        return 0
+    if secret == "previous":
+        return 1
+    raise ValueError("Secret must be current or previous.")
 
 
 def _status_range(status: int | str) -> tuple[int, int]:
