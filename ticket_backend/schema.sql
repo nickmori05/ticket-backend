@@ -139,6 +139,9 @@ CREATE TABLE IF NOT EXISTS api_audit_log (
     ticket_id INTEGER,
     status INTEGER NOT NULL,
     client TEXT,
+    -- 1 when the request used the token's previous secret during a rotation grace period, 0 for the current secret.
+    -- NULL for rows recorded before this was stored.
+    previous_secret INTEGER,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 

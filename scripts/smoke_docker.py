@@ -339,6 +339,9 @@ def main() -> int:
         assert rotated["name"] == "smoke" and rotated["previous_valid_until"], "CLI did not rotate with a grace period"
         for secret in (token, rotated["token"]):
             assert request(api_address(), "/stats", bearer=secret)[0] == 200, "A secret was refused during the grace"
+        previous_used = command("audit", "list", "--token", "smoke", "--secret", "previous")
+        assert previous_used and all(row["previous_secret"] for row in previous_used), \
+            "CLI did not list requests made with the previous secret"
         status, replayed = request(api_address(), "/tickets", "POST", payload, key, bearer=rotated["token"])
         assert status == 201 and replayed == submitted, "Rotated token lost its idempotency keys"
         previous, token = token, command("token", "rotate", "smoke")["token"]

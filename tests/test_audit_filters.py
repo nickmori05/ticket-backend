@@ -188,7 +188,8 @@ class AuditFilterApiTests(unittest.TestCase):
     def test_openapi_documents_the_new_parameters(self):
         operation = self.client.get("/openapi.json").json()["paths"]["/audit"]["get"]
         parameters = {parameter["name"]: parameter for parameter in operation["parameters"]}
-        self.assertEqual(set(parameters), {"limit", "offset", "token", "ticket_id", "status", "since", "until"})
+        self.assertEqual(set(parameters), {"limit", "offset", "token", "ticket_id", "status", "since", "until",
+                                           "secret"})
         self.assertIn("4xx", parameters["status"]["description"])
 
 

@@ -189,6 +189,9 @@ class AuditOutput(BaseModel):
     ticket_id: Annotated[int | None, Field(description="The ticket named in the path, or created by the request.")]
     status: Annotated[int, Field(description="HTTP status code of the response.")]
     client: Annotated[str | None, Field(description="Address of the client, or of the proxy in front of it.")]
+    previous_secret: Annotated[bool | None, Field(
+        description="True when the request used the token's previous secret during a rotation grace period, false "
+                    "for the current secret, or null for rows recorded before this was stored.")]
     created_at: str
 
 
@@ -199,6 +202,8 @@ class AuditSummaryOutput(BaseModel):
     client_errors: Annotated[int, Field(description="Requests answered with a 4xx status, including 403s.")]
     forbidden: Annotated[int, Field(description="Requests refused because the token lacked the route's scope.")]
     server_errors: Annotated[int, Field(description="Requests answered with a 5xx status.")]
+    previous_secret: Annotated[int, Field(
+        description="Requests that used the token's previous secret during a rotation grace period.")]
     first_request_at: str | None
     last_request_at: Annotated[str | None, Field(description="Null when the token made no requests in the window.")]
 
@@ -298,6 +303,7 @@ def create_app(
                                 detail=f"This token is limited to {limit} requests per minute; "
                                        f"retry in {decision.retry_after} seconds.")
         request.state.audit_token = access["name"]
+        request.state.audit_previous_secret = access["previous_secret"]
         return access
 
     def requires(scope: str):
@@ -517,9 +523,12 @@ def create_app(
         status: Annotated[str | None, Query(pattern=r"^[1-5](\d\d|xx)$", description=AUDIT_STATUS)] = None,
         since: Annotated[str | None, Query(max_length=32, description=AUDIT_SINCE)] = None,
         until: Annotated[str | None, Query(max_length=32, description=AUDIT_UNTIL)] = None,
+        secret: Annotated[Literal["current", "previous"] | None, Query(
+            description="Only requests made with the current secret, or with the previous secret during a "
+                        "rotation grace period")] = None,
     ):
         return list_audit(database, limit, offset=offset, token=token, ticket_id=ticket_id, status=status,
-                          since=since, until=until)
+                          since=since, until=until, secret=secret)
 
     @protected.get("/audit/summary", response_model=list[AuditSummaryOutput], dependencies=[Depends(auditor)])
     def audit_summary(

@@ -137,6 +137,8 @@ def parser() -> argparse.ArgumentParser:
     audit_list.add_argument("--status", metavar="CODE", help="Only this code, such as 403, or class, such as 4xx")
     audit_list.add_argument("--since", metavar="TIME", help="Only requests at or after this UTC date or time")
     audit_list.add_argument("--until", metavar="TIME", help="Only requests before this UTC date or time")
+    audit_list.add_argument("--secret", choices=("current", "previous"),
+                            help="Only requests made with this secret of a rotated token")
     audit_list.add_argument("--limit", type=int, default=20)
     audit_list.add_argument("--offset", type=int, default=0)
     audit_summary = audit_actions.add_parser("summary", help="Count each token's requests, least recently used first")
@@ -232,7 +234,9 @@ def display(command: str, result, action: str | None = None) -> None:
             print("No recorded API requests.")
         for row in result:
             ticket = f" (ticket #{row['ticket_id']})" if row["ticket_id"] is not None else ""
-            print(f"{row['created_at']} UTC, {row['token']}: {row['method']} {row['path']} -> {row['status']}{ticket}")
+            previous = " (previous secret)" if row["previous_secret"] else ""
+            print(f"{row['created_at']} UTC, {row['token']}{previous}: {row['method']} {row['path']} -> "
+                  f"{row['status']}{ticket}")
     elif command == "audit" and action == "summary":
         if not result:
             print("No API tokens or recorded requests.")
@@ -244,6 +248,8 @@ def display(command: str, result, action: str | None = None) -> None:
             if row["forbidden"]:
                 outcomes += f" ({row['forbidden']} forbidden)"
             outcomes += f", {plural(row['server_errors'], 'server error')}"
+            if row["previous_secret"]:
+                outcomes += f", {row['previous_secret']} with previous secret"
             print(f"{row['token']}: {plural(row['requests'], 'request')}, last {row['last_request_at']} UTC "
                   f"({outcomes})")
     elif command == "audit":
@@ -360,7 +366,7 @@ def main(argv: list[str] | None = None) -> int:
             result = prune_notifications(args.older_than, args.database)
         elif args.command == "audit" and args.action == "list":
             result = list_audit(args.database, args.limit, offset=args.offset, token=args.token, ticket_id=args.ticket,
-                                status=args.status, since=args.since, until=args.until)
+                                status=args.status, since=args.since, until=args.until, secret=args.secret)
         elif args.command == "audit" and args.action == "summary":
             result = summarize_audit(args.database, since=args.since, until=args.until)
         elif args.command == "audit":

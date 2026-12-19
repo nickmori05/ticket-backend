@@ -35,6 +35,7 @@ def _add_missing_columns(connection: sqlite3.Connection) -> None:
         ("api_tokens", "previous_token_hash", "TEXT"), ("api_tokens", "previous_expires_at", "TIMESTAMP"),
         ("ticket_comments", "edited_at", "TIMESTAMP"), ("ticket_comments", "edited_by", "TEXT"),
         ("ticket_comments", "deleted_at", "TIMESTAMP"), ("ticket_comments", "deleted_by", "TEXT"),
+        ("api_audit_log", "previous_secret", "INTEGER"),
     ):
         columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
         if column not in columns:

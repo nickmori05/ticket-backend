@@ -1,7 +1,7 @@
 """Records each API request made with a valid token in the audit log, once its response is decided.
 
-The token check stores the token's name on the request, and a route that creates a ticket stores the new ID, so this
-middleware learns who made the request without checking the token again.
+The token check stores the token's name and whether the previous secret was used, and a route that creates a ticket
+stores the new ID, so this middleware learns who made the request without checking the token again.
 """
 
 import logging
@@ -44,6 +44,7 @@ def record_requests(app: FastAPI, database: Path) -> None:
                 record_request, database, token, request.method, request.url.path,
                 getattr(request.scope.get("route"), "path", None), status,
                 ticket_id=ticket_id, client=request.client.host if request.client else None,
+                previous_secret=bool(getattr(request.state, "audit_previous_secret", False)),
             )
         except (sqlite3.Error, OSError) as error:
             # The response is already decided, and a write may have committed, so report it rather than fail it.
